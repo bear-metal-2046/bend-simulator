@@ -1,0 +1,62 @@
+Bear Metal Bend Trainer - self-hosting
+1. Unzip this folder anywhere.
+2. Serve it with any static web server, for example:  python3 -m http.server 8000
+3. Open http://localhost:8000
+Opening index.html straight from disk (file://) will not work: browsers block the CAD kernel (WebAssembly) and modules there.
+STEP files are read inside the browser and never uploaded anywhere.
+
+DRAWINGS
+The Drawing tab makes a flat-pattern bend drawing of the loaded part (letter landscape): front view of the flat with the bend lines
+(location from the free edge to 3 decimals, bend width, UP/DOWN and the machine angle), the flat side view with thickness,
+an isometric view of the folded part and folded side/top views with outside flange lengths. Download it as PDF or SVG.
+Title block fields (team, season, material, drawing name) are editable. The PDF writer is built in (no extra libraries).
+
+DEFAULT PART
+The simulator opens samples/AB_Pivot_FrontBackPlate.stp when it starts. The "Sample parts" menu in the header lists every
+file in the SAMPLES list near the bottom of app.js (all kept in the samples/ folder); the first entry is the one that opens at
+start. To add or change samples, put the STEP file in samples/ and edit that list.
+
+REALISTIC VIEW
+The Realistic button uses three.js add-ons kept in addons/ (MIT licence, see addons/LICENSE-three.txt): a studio
+environment for reflections, soft shadows and ambient occlusion. Turn it off on slow computers.
+
+BACK GAUGE AXES (matches BendCut, https://9thaxis.com/bendcut/)
+X = die centre to the gauge's lower edge (sets the flange length). R = finger height, 0 = top of the lower finger level with the die top.
+Lower-edge bends: R centres the sheet on the lower finger ((finger depth + thickness) / 2, e.g. 0.219" for 0.0625" sheet). When X is
+less than half the die width the finger rests on the die top instead (R = finger depth, 0.375"). Side-to-side finger positions are by eye.
+
+MACHINE FRAME (from the team's T-SlotBase.stp)
+The collision check now includes the 1" bed plate under the T-slot base (9.25" deep) and the two 1" side
+frames. The frames stand 29.1" apart (inside faces), centred on the tool stack, behind the die. Their
+C-shaped throat is 5.43" deep behind the die centre. A part wider than 29.1" with a flange that points
+back past the throat is reported as hitting "the machine side frame". In the side view the frame
+nearest the camera is hidden so it does not block the view; the far one shows the throat outline.
+
+BEND ORDER
+The Steps tab suggests an order (fewest tool changes and pieces). Use the up/down arrows on a step to set your own
+order; it is saved per part name in this browser, and tools and back gauge are re-planned for it. Orders the team has
+proven on the brake can be built in: add them to PROVEN_ORDERS near the top of recompute() in app.js
+(key = file name without extension, lower case; n = number of bends; order = bend numbers minus 1, in order).
+The planner also avoids orders where the back gauge would touch a sloped flange (one left at an angle by an earlier
+bend that is not 90 degrees): the finger then meets an edge of a slanted face and the flange length comes out wrong.
+When no order avoids it, the step card says so, so the operator can measure that flange after the bend.
+
+PUNCHES (Langmuir, profiles from the team's CAD, Dec 2026)
+30 deg Narrow Acute: standard for 0.040", 0.0625" and 0.125" 5052 (pieces 1, 1, 2, 2, 4, 8, 16; the dies have one 1").
+85 deg Extreme Gooseneck: used automatically only when the acute punch cannot clear (same 0.039" tip radius).
+88 deg Gooseneck: when picked in the Punch list, and automatically as the fallback for heavy-radius parts (then the 85 deg extreme gooseneck if the 88 cannot clear either).  35 deg Heavy Duty: used automatically, and only, for parts
+drawn with a 0.125" inside radius (third-party / FRC field parts; files named GE-xxxxx with 0.125" sheet count too).  Goosenecks and the heavy duty have one each of
+1, 2, 4, 8, 16" (Setup > Pieces on hand).  Goosenecks can go in either way round: for each bend the planner picks the way that keeps flanges bent earlier off the back gauge (Setup can fix one direction).
+
+TOOL LIBRARY (Setup tab)
+Every punch and die lists the pieces on hand, any length in 0.25" steps (e.g. 2" pieces machined to 1.25/1.5/1.75").
+A stack can only use lengths that BOTH the punch and the die have. Edit names, tip angle/radius, V opening and, for punches,
+when each one is used. "Add a punch/die from a STEP file" reads a STEP of one tool piece (any length; only its end profile
+is used). Changes are saved in that browser. To give everyone the same library: Setup > Download tools.json, then upload
+tools.json next to index.html on the website. Browsers load it on start unless they have newer edits of their own.
+(The zip does not include a tools.json, so uploading a new version of the trainer never overwrites your library.)
+
+DXF AND FLAT STEP (Drawing tab)
+Download DXF: the flat pattern only, full size, inches, seen from the A side. Layers: CUT (outline and holes; round holes
+are circles), BEND_UP (blue) and BEND_DOWN (red) centre lines - hide or delete the bend layers if your cutter would cut them.
+Download flat STEP: the unfolded part as a 3D solid in millimetres, A side on top (+Z), round holes as true cylinders.

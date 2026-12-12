@@ -1,0 +1,1177 @@
+/* Sheet-metal unfold engine.  Works in browser (global SM) and Node (module.exports).
+ * Units: millimetres internally.
+ * Pipeline: tessellated STEP faces -> classify (plane / cylinder) -> find bends (inner+outer
+ * cylinders) -> panels (pairs of parallel faces t apart) -> panel tree -> kinematics. */
+(function (root) {
+'use strict';
+const SM = {};
+const PI = Math.PI, D2R = PI / 180, R2D = 180 / PI;
+
+/* ---------- small vector / matrix helpers (mat4 = row-major array of 16) ---------- */
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len = a => Math.hypot(a[0], a[1], a[2]);
+const norm = a => { const l = len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const I4 = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const mmul = (a, b) => { const r = new Array(16); for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0; for (let k = 0; k < 4; k++) s += a[i * 4 + k] * b[k * 4 + j]; r[i * 4 + j] = s; } return r; };
+const mapp = (m, p) => [m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3], m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7], m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11]];
+const mrot = (m, p) => [m[0] * p[0] + m[1] * p[1] + m[2] * p[2], m[4] * p[0] + m[5] * p[1] + m[6] * p[2], m[8] * p[0] + m[9] * p[1] + m[10] * p[2]];
+const frame = (o, x, y, z) => [x[0], y[0], z[0], o[0], x[1], y[1], z[1], o[1], x[2], y[2], z[2], o[2], 0, 0, 0, 1];
+const minv = m => {
+  const r = [m[0], m[4], m[8], 0, m[1], m[5], m[9], 0, m[2], m[6], m[10], 0, 0, 0, 0, 1];
+  const t = [m[3], m[7], m[11]];
+  r[3] = -(r[0] * t[0] + r[1] * t[1] + r[2] * t[2]); r[7] = -(r[4] * t[0] + r[5] * t[1] + r[6] * t[2]); r[11] = -(r[8] * t[0] + r[9] * t[1] + r[10] * t[2]);
+  return r;
+};
+const rodrigues = (v, k, ang) => { // rotate v about unit axis k
+  const c = Math.cos(ang), s = Math.sin(ang), kv = cross(k, v), kd = dot(k, v) * (1 - c);
+  return [v[0] * c + kv[0] * s + k[0] * kd, v[1] * c + kv[1] * s + k[1] * kd, v[2] * c + kv[2] * s + k[2] * kd];
+};
+SM.math = { sub, add, mul, dot, cross, len, norm, I4, mmul, mapp, mrot, frame, minv, rodrigues };
+
+function eig3(A) { // symmetric 3x3 Jacobi; returns {vals, vecs(columns as arrays)} ascending
+  const a = A.map(r => r.slice()), v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let it = 0; it < 60; it++) {
+    let p = 0, q = 1, mx = Math.abs(a[0][1]);
+    if (Math.abs(a[0][2]) > mx) { p = 0; q = 2; mx = Math.abs(a[0][2]); }
+    if (Math.abs(a[1][2]) > mx) { p = 1; q = 2; mx = Math.abs(a[1][2]); }
+    if (mx < 1e-15) break;
+    const th = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+    const t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+    for (let k = 0; k < 3; k++) { const x = a[k][p], y = a[k][q]; a[k][p] = c * x - s * y; a[k][q] = s * x + c * y; }
+    for (let k = 0; k < 3; k++) { const x = a[p][k], y = a[q][k]; a[p][k] = c * x - s * y; a[q][k] = s * x + c * y; }
+    for (let k = 0; k < 3; k++) { const x = v[k][p], y = v[k][q]; v[k][p] = c * x - s * y; v[k][q] = s * x + c * y; }
+  }
+  const o = [0, 1, 2].sort((i, j) => a[i][i] - a[j][j]);
+  return { vals: o.map(i => a[i][i]), vecs: o.map(i => [v[0][i], v[1][i], v[2][i]]) };
+}
+
+/* ---------- configuration defaults (user-editable in UI) ---------- */
+SM.IN = 25.4;
+SM.defaultConfig = () => ({
+  // tested values supplied by the user (inside radius mm, K-factor), keyed by thickness in inches
+  materials: [
+    { name: '0.040"', t: 0.040 * 25.4, radius: 0.039 * 25.4, k: 0.43, die: 'acute16', springback: 0 },
+    { name: '0.0625"', t: 0.0625 * 25.4, radius: 0.039 * 25.4, k: 0.43, die: 'acute16', springback: 0 },
+    { name: '0.125"', t: 0.125 * 25.4, radius: 0.080 * 25.4, k: 0.43, die: 'acute25', springback: 0 },
+  ],
+  uts: 228,            // MPa, 5052-H32 typical (editable)
+  dies: [
+    { id: 'acute16', segments: [1, 2, 2, 4, 8, 16], name: 'Acute Die 16 mm / 30\u00b0', v: 16, angle: 30, height: 47.29, width: 30,
+      /* measured from the team's CAD of the 4" die: [y across, z up] mm, shoulders at z = 0. The 0.5" x 0.5" tang that sits in the T-slot is not part of the height. */
+      points: [[-14.986,-47.295],[-14.986,-0.254],[-14.912,-0.074],[-14.732,0.0],[-8.443,0.0],[-8.207,-0.071],[-8.031,-0.246],[-2.751,-21.016],[-2.494,-21.417],[-2.012,-21.59],[2.088,-21.585],[2.441,-21.458],[2.69,-21.176],[8.534,-0.554],[8.672,-0.287],[8.938,-0.076],[9.268,0.0],[14.745,0.0],[14.902,-0.066],[14.983,-0.216],[14.948,-47.295]] },
+    { id: 'acute25', segments: [1, 2, 2, 4, 8, 16], name: 'Acute Die 25 mm / 30\u00b0', v: 25, angle: 30, height: 47.29, width: 45,
+      /* measured from the team's CAD of the 4" die (file named "30 mm"): V opening 1.03 in at the shoulders, 30 deg, [y across, z up] mm */
+      points: [[-22.492,-47.295],[-22.492,-0.254],[-22.418,-0.074],[-22.238,0.0],[-13.124,0.0],[-12.888,-0.071],[-12.713,-0.244],[-5.065,-29.908],[-4.78,-30.33],[-4.328,-30.48],[4.366,-30.48],[4.727,-30.368],[4.989,-30.099],[13.251,-0.556],[13.414,-0.259],[13.691,-0.061],[13.985,0.0],[22.25,0.0],[22.484,-0.193],[22.492,-47.295]] },
+  ],
+  // Langmuir punches, profiles measured from the team's CAD (Dec 2026): [y across (+ toward the back gauge), z up] mm, tip at 0,0.
+  // height = shoulder the holder clamps on; segments = lengths on hand for that punch (inches; omit = the shared set below).
+  // Goosenecks are stored with the relief (throat) toward the operator; Setup can turn them round.
+  // Auto choice: 30 deg narrow acute for everything; 85 deg extreme gooseneck (same 0.039" tip) when the acute cannot clear;
+  // 35 deg heavy duty only for parts drawn with a 0.125" inside radius (third-party / FRC field parts), with the 88 deg gooseneck as
+  // their fallback (no gooseneck has a 0.125" tip); otherwise the 88 deg gooseneck only when picked.
+  punches: [
+    { id: 'acute30', name: '30\u00b0 Narrow Acute Punch', segments: [1, 1, 2, 2, 4, 8, 16], angle: 30, tipRadius: 0.99, height: 117.094, maxHalfWidth: 9.52, throat: 0, primary: true, penalty: 0,
+      points: [[0.0,0],[-0.29,0.036],[-0.598,0.183],[-0.808,0.386],[-0.951,0.641],[-3.199,9.012],[-3.207,76.25],[-3.422,76.677],[-9.352,82.608],[-9.491,82.828],[-9.548,83.082],[-9.549,116.713],[-9.168,117.094],[-7.136,117.094],[-7.077,116.799],[-6.881,116.525],[-6.621,116.373],[-6.324,116.334],[-5.877,116.517],[-5.63,116.931],[-5.632,117.269],[-5.78,117.572],[-6.045,117.781],[-6.374,117.856],[-6.374,132.207],[-5.612,132.969],[5.564,132.969],[6.326,132.207],[6.326,117.856],[5.997,117.781],[5.732,117.572],[5.584,117.269],[5.574,116.969],[5.801,116.542],[6.02,116.396],[6.276,116.334],[6.573,116.373],[6.833,116.525],[7.029,116.799],[7.088,117.094],[9.12,117.094],[9.501,116.713],[9.493,83.008],[9.278,82.581],[3.348,76.65],[3.155,76.213],[3.151,9.012],[0.903,0.641],[0.76,0.386],[0.55,0.183],[0.289,0.051]] },
+    { id: 'gn85', name: '85\u00b0 Extreme Gooseneck Punch', angle: 85, tipRadius: 0.99, height: 115.087, maxHalfWidth: 55.57, throat: 1, primary: false, penalty: 6, segments: [1, 2, 4, 8, 16],
+      points: [[0.0,0],[0.377,0.074],[0.697,0.287],[5.725,5.78],[5.806,5.978],[6.352,9.065],[6.48,9.401],[6.654,9.644],[55.172,62.591],[55.454,63.033],[55.57,63.545],[55.572,104.717],[55.472,105.02],[45.561,114.939],[45.301,115.078],[6.858,115.087],[6.619,115.147],[6.422,115.334],[6.35,115.595],[6.35,130.2],[5.588,130.962],[-5.588,130.962],[-6.35,130.2],[-6.35,115.849],[-6.021,115.775],[-5.781,115.594],[-5.629,115.335],[-5.593,114.999],[-5.668,114.747],[-5.825,114.535],[-6.262,114.33],[-6.561,114.355],[-6.857,114.518],[-7.053,114.793],[-7.112,115.087],[-9.071,115.087],[-9.579,114.579],[-9.579,98.173],[-9.529,97.953],[-9.408,97.793],[-9.211,97.684],[25.143,87.834],[25.856,87.591],[26.871,87.097],[28.091,86.216],[29.114,85.113],[29.9,83.83],[30.748,81.838],[31.398,79.773],[31.844,77.654],[32.081,75.502],[32.108,73.336],[32.043,72.255],[31.754,70.11],[31.258,68.002],[30.559,65.953],[29.664,63.981],[-4.45,4.837],[-4.489,4.547],[-4.378,4.303],[-0.73,0.321],[-0.377,0.074]] },
+    { id: 'gn88', name: '88\u00b0 Gooseneck Punch', angle: 88, tipRadius: 0.76, height: 95.098, maxHalfWidth: 23.97, throat: 1, primary: false, penalty: 8, auto: false, heavyAlt: true, segments: [1, 2, 4, 8, 16],
+      points: [[0.0,0],[-0.291,0.05],[-0.567,0.233],[-8.66,8.613],[-8.767,8.883],[-8.678,9.123],[0.942,20.59],[1.131,20.918],[1.234,21.283],[1.235,69.059],[1.105,69.487],[0.805,69.913],[-13.957,84.675],[-14.056,84.931],[-14.056,94.59],[-13.548,95.098],[-7.131,95.098],[-7.072,94.803],[-6.903,94.554],[-6.652,94.39],[-6.319,94.337],[-5.901,94.496],[-5.644,94.862],[-5.62,95.235],[-5.775,95.576],[-6.04,95.785],[-6.369,95.86],[-6.369,110.211],[-5.607,110.973],[5.569,110.973],[6.331,110.211],[6.331,95.86],[6.036,95.8],[5.788,95.632],[5.638,95.415],[5.569,95.123],[5.667,94.724],[5.957,94.434],[6.356,94.336],[6.716,94.44],[7.001,94.735],[7.093,95.098],[23.202,95.098],[23.493,95.04],[23.713,94.9],[23.874,94.695],[23.963,94.373],[23.953,24.563],[23.857,24.389],[0.529,0.233],[0.287,0.064]] },
+    { id: 'hd35', name: '35\u00b0 Heavy Duty Punch', angle: 35, tipRadius: 3.175, height: 103.861, maxHalfWidth: 14.22, throat: 0, primary: false, penalty: 0, heavy: true, segments: [1, 2, 4, 8, 16],
+      points: [[0.0,0.001],[-0.935,0.118],[-1.379,0.278],[-1.925,0.591],[-2.601,1.246],[-3.056,2.071],[-14.302,37.813],[-14.303,103.099],[-13.541,103.861],[-7.191,103.861],[-7.132,103.566],[-6.963,103.317],[-6.712,103.153],[-6.454,103.099],[-6.023,103.216],[-5.747,103.52],[-5.667,103.886],[-5.771,104.245],[-6.066,104.531],[-6.429,104.623],[-6.429,118.974],[-5.667,119.736],[5.509,119.736],[6.271,118.974],[6.271,104.623],[5.908,104.531],[5.613,104.245],[5.509,103.886],[5.589,103.52],[5.865,103.216],[6.296,103.099],[6.554,103.153],[6.805,103.317],[6.974,103.566],[7.033,103.861],[13.383,103.861],[14.145,103.099],[14.138,37.747],[2.898,2.071],[2.443,1.246],[1.767,0.591],[0.927,0.164]] },
+  ],
+  gooseRelief: 'auto',   // 'auto' = either way round, whichever keeps folded flanges off the back gauge; or 'front' / 'back'
+  // tooling segments on hand (inches): the dies and the 30 deg punch (two 2" pieces each); other punches list their own
+  segments: [1, 2, 2, 4, 8, 16], plannedSegments: [1.25, 1.5, 1.75], usePlanned: false, stackGapMax: 0.25, stackShortMax: 0.375,
+  machine: { fingerWidth: 50.8, fingerBody: 76.2, fingerFoot: 25.4, fingerBelow: 9.525, slotW: 31.78, slotD: 29.2, fingerCount: 2, tonLimit: 25, bedLength: 33 * 25.4, rMin: 0, rMax: 4.8 * 25.4, fingerDieGap: 0, gaugeMargin: 6.35, tableHalf: 30, baseH: 30.23, slotHalf: 6.92, slotDepth: 13.34, bedHalf: 420.29, fingerHeight: 9.525, strokeLimit: 4 * 25.4, daylight: 9 * 25.4 },
+});
+
+/* =====================================================================
+ *  analyze(): raw tessellation -> bends / panels / tree
+ * ===================================================================== */
+SM.analyze = function (mesh, cfg) {
+  cfg = cfg || SM.defaultConfig();
+  const pos = mesh.pos, nor = mesh.nor, idx = mesh.idx, nV = pos.length / 3;
+  const P = i => [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]];
+  const Nn = i => [nor[3 * i], nor[3 * i + 1], nor[3 * i + 2]];
+  const warnings = [];
+  const key = p => Math.round(p[0] / 0.004) + ',' + Math.round(p[1] / 0.004) + ',' + Math.round(p[2] / 0.004);
+
+  /* --- faces --- */
+  const faces = mesh.faces.map((f, id) => {
+    const set = new Set(); let area = 0;
+    for (let t = f.first; t <= f.last; t++) {
+      const a = idx[3 * t], b = idx[3 * t + 1], c = idx[3 * t + 2];
+      set.add(a); set.add(b); set.add(c);
+      area += 0.5 * len(cross(sub(P(b), P(a)), sub(P(c), P(a))));
+    }
+    const vs = [...set];
+    return { id, first: f.first, last: f.last, vs, area, keys: new Set(vs.map(v => key(P(v)))), kind: 'other' };
+  });
+
+  /* --- classify --- */
+  for (const f of faces) {
+    const n = f.vs.length; if (!n) continue;
+    let mn = [0, 0, 0]; for (const v of f.vs) mn = add(mn, Nn(v)); mn = norm(mn);
+    let dev = 0; for (const v of f.vs) dev = Math.max(dev, 1 - dot(Nn(v), mn));
+    if (dev < 2e-6) {
+      let d = 0; for (const v of f.vs) d += dot(mn, P(v)); f.kind = 'plane'; f.n = mn; f.d = d / n; continue;
+    }
+    // cylinder test: all normals perpendicular to one axis
+    const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (const v of f.vs) { const q = Nn(v); for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i][j] += q[i] * q[j] / n; }
+    const E = eig3(C);
+    if (E.vals[0] > 2e-5 || E.vals[1] < 1e-4) continue;
+    let a = norm(E.vecs[0]);
+    const tmp = Math.abs(a[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const u = norm(cross(a, tmp)), w = cross(a, u); // u x w = a
+    // Kasa circle fit in (u,w)
+    let ctr = [0, 0, 0]; for (const v of f.vs) ctr = add(ctr, P(v)); ctr = mul(ctr, 1 / n); const PL = v => sub(P(v), ctr);   // fit about the face centroid: parts placed metres from the origin lose the fit to rounding otherwise
+    let Sx = 0, Sy = 0, Sxx = 0, Syy = 0, Sxy = 0, Sz = 0, Sxz = 0, Syz = 0, sa = 0;
+    for (const v of f.vs) {
+      const p = PL(v), x = dot(p, u), y = dot(p, w), z = x * x + y * y; sa += dot(p, a);
+      Sx += x; Sy += y; Sxx += x * x; Syy += y * y; Sxy += x * y; Sz += z; Sxz += x * z; Syz += y * z;
+    }
+    // solve [Sxx Sxy Sx; Sxy Syy Sy; Sx Sy n] [D E F]^T = -[Sxz Syz Sz]
+    const M3 = [[Sxx, Sxy, Sx], [Sxy, Syy, Sy], [Sx, Sy, n]], rhs = [-Sxz, -Syz, -Sz];
+    const det3 = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    const dM = det3(M3); if (Math.abs(dM) < 1e-12) continue;
+    const sol = [0, 1, 2].map(c => { const m = M3.map((r, i) => r.map((x, j) => j === c ? rhs[i] : x)); return det3(m) / dM; });
+    const cx = -sol[0] / 2, cy = -sol[1] / 2, rr2 = cx * cx + cy * cy - sol[2];
+    if (!(rr2 > 0)) continue;
+    let r = Math.sqrt(rr2), c0 = add(ctr, add(add(mul(u, cx), mul(w, cy)), mul(a, sa / n)));
+    // short arcs (a few degrees of a small radius) make the point fit unreliable: then intersect the surface normals instead
+    { let rs0 = 0; for (const v of f.vs) { const q = sub(P(v), c0), qr = sub(q, mul(a, dot(q, a))); rs0 = Math.max(rs0, Math.abs(len(qr) - r)); }
+      if (rs0 > 0.02 + 0.002 * r) {
+        let a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0;
+        for (const v of f.vs) { const p = PL(v), q = Nn(v), x = dot(p, u), y = dot(p, w); let nx = dot(q, u), ny = dot(q, w); const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+          const m11 = 1 - nx * nx, m12 = -nx * ny, m22 = 1 - ny * ny; a11 += m11; a12 += m12; a22 += m22; b1 += m11 * x + m12 * y; b2 += m12 * x + m22 * y; }
+        const dA = a11 * a22 - a12 * a12;
+        if (Math.abs(dA) > 1e-9) { const ncx = (b1 * a22 - b2 * a12) / dA, ncy = (a11 * b2 - a12 * b1) / dA; let rs = 0; for (const v of f.vs) { const p = PL(v); rs += Math.hypot(dot(p, u) - ncx, dot(p, w) - ncy); }
+          r = rs / n; c0 = add(ctr, add(add(mul(u, ncx), mul(w, ncy)), mul(a, sa / n))); f.normFit = true; }
+      } }
+    let res = 0, rad = 0;
+    for (const v of f.vs) { const q = sub(P(v), c0), qr = sub(q, mul(a, dot(q, a))); res = Math.max(res, Math.abs(len(qr) - r)); rad += dot(Nn(v), qr) / (len(qr) || 1); }
+    if (res > (f.normFit ? 0.04 : 0.02) + 0.002 * r) continue;
+    f.kind = 'cyl'; f.a = a; f.cu = u; f.cw = w; f.c0 = c0; f.r = r; f.concave = rad < 0;
+    // angular span (right-handed about a: angle measured from u toward w)
+    const angs = f.vs.map(v => { const q = sub(P(v), c0), qr = sub(q, mul(a, dot(q, a))); return Math.atan2(dot(qr, w), dot(qr, u)); }).sort((p, q) => p - q);
+    let gap = 0, gi = 0;
+    for (let i = 0; i < angs.length; i++) { const g = i === angs.length - 1 ? angs[0] + 2 * PI - angs[i] : angs[i + 1] - angs[i]; if (g > gap) { gap = g; gi = i; } }
+    f.a0 = angs[(gi + 1) % angs.length]; f.span = 2 * PI - gap;
+    let zmin = 1e18, zmax = -1e18; for (const v of f.vs) { const z = dot(sub(P(v), c0), a); zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); }
+    f.zmin = zmin; f.zmax = zmax;
+    f.radialAt = ang => add(mul(u, Math.cos(ang)), mul(w, Math.sin(ang)));
+    f.midDir = f.radialAt(f.a0 + f.span / 2);
+  }
+
+  SM._dbgFaces = faces;
+  /* --- pair inner (concave) with outer (convex) cylinders => bend candidates --- */
+  const cyls = faces.filter(f => f.kind === 'cyl' && f.span < 2 * PI - 0.35);
+  const inner = cyls.filter(f => f.concave), outer = cyls.filter(f => !f.concave);
+  const coaxial = (A, B) => {
+    if (Math.abs(dot(A.a, B.a)) < 0.99995) return false;
+    const d = sub(B.c0, A.c0), perp = sub(d, mul(A.a, dot(d, A.a)));
+    return len(perp) < ((A.span < 0.7 || B.span < 0.7 || A.normFit || B.normFit) ? 0.12 : 0.03);
+  };
+  const pairs = [];
+  for (const I of inner) for (const O of outer) {
+    if (!coaxial(I, O) || O.r <= I.r + 0.05) continue;
+    if (Math.abs(O.span - I.span) > 0.02 || dot(I.midDir, mul(O.midDir, dot(I.a, O.a) > 0 ? 1 : 1)) < (I.span < 0.7 ? 0.995 : 0.9999)) continue;
+    // axial overlap
+    const oI = [I.zmin, I.zmax], aoff = dot(sub(O.c0, I.c0), I.a), sg = dot(I.a, O.a) > 0 ? 1 : -1;
+    const o1 = sg > 0 ? O.zmin + aoff : -O.zmax + aoff, o2 = sg > 0 ? O.zmax + aoff : -O.zmin + aoff;
+    if (Math.min(oI[1], o2) - Math.max(oI[0], o1) < 0.01) continue;
+    pairs.push({ I, O, t: O.r - I.r });
+  }
+  // sheet thickness = most common (O.r - I.r)
+  let t = 0;
+  if (pairs.length) {
+    const bins = {}; for (const p of pairs) { const k = Math.round(p.t / 0.02); bins[k] = (bins[k] || 0) + 1; }
+    const best = Object.keys(bins).sort((a, b) => bins[b] - bins[a])[0]; t = +best * 0.02;
+    const ts = pairs.filter(p => Math.abs(p.t - t) < 0.04).map(p => p.t); t = ts.reduce((a, b) => a + b, 0) / ts.length;
+  }
+  if (!t) return { ok: false, error: 'No bends found. This tool needs a solid sheet-metal body with cylindrical bend faces (not a flat pattern or a surface model).', warnings, faces };
+  // outer bend faces left without an inner partner: the inner face of a short, small-radius arc is easy to mis-fit from its own
+  // points, so look for a face lying exactly one thickness inside the outer cylinder and adopt the outer cylinder's axis
+  if (t) {
+    const pairedO = new Set(pairs.filter(p => Math.abs(p.t - t) < 0.04).map(p => p.O.id)), pairedI = new Set(pairs.filter(p => Math.abs(p.t - t) < 0.04).map(p => p.I.id));
+    for (const O of outer) {
+      if (pairedO.has(O.id) || O.r - t < 0.2) continue;
+      const ri = O.r - t;
+      for (const f of faces) {
+        if (pairedI.has(f.id) || f === O || !(f.kind === 'other' || (f.kind === 'cyl' && f.concave)) || f.vs.length < 3) continue;
+        let ok = true, zmin = 1e18, zmax = -1e18; for (const v of f.vs) { const q = sub(P(v), O.c0), z = dot(q, O.a), qr = sub(q, mul(O.a, z)); if (Math.abs(len(qr) - ri) > 0.03) { ok = false; break; } zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); }
+        if (!ok || Math.min(zmax, O.zmax) - Math.max(zmin, O.zmin) < 0.01) continue;
+        const u = O.cu, w = O.cw, angs = f.vs.map(v => { const q = sub(P(v), O.c0), qr = sub(q, mul(O.a, dot(q, O.a))); return Math.atan2(dot(qr, w), dot(qr, u)); }).sort((p, q) => p - q);
+        let gap = 0, gi = 0; for (let i = 0; i < angs.length; i++) { const g = i === angs.length - 1 ? angs[0] + 2 * PI - angs[i] : angs[i + 1] - angs[i]; if (g > gap) { gap = g; gi = i; } }
+        const span = 2 * PI - gap; if (Math.abs(span - O.span) > 0.03) continue;
+        Object.assign(f, { kind: 'cyl', a: O.a, cu: u, cw: w, c0: O.c0, r: ri, concave: true, a0: angs[(gi + 1) % angs.length], span, zmin, zmax });
+        f.radialAt = ang => add(mul(u, Math.cos(ang)), mul(w, Math.sin(ang))); f.midDir = f.radialAt(f.a0 + f.span / 2);
+        pairs.push({ I: f, O, t }); pairedO.add(O.id); pairedI.add(f.id); break;
+      }
+    }
+  }
+  if (SM._dbg) console.log('pairs', pairs.map(p => p.I.id + '/' + p.O.id + ':' + p.t.toFixed(2)).join(' '), 't', t);
+  const pairOf = new Map(); for (const p of pairs) if (Math.abs(p.t - t) < 0.04 && !pairOf.has(p.I.id)) pairOf.set(p.I.id, p);
+
+  /* --- planar faces -> panels (pairs of parallel faces t apart) --- */
+  const planes = faces.filter(f => f.kind === 'plane');
+  const basis = n => { const tmp = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]; const e1 = norm(cross(n, tmp)); return [e1, cross(n, e1)]; };
+  const bbox2 = (f, B) => { let a = 1e18, b = 1e18, c = -1e18, d = -1e18; for (const v of f.vs) { const p = P(v), x = dot(p, B[0]), y = dot(p, B[1]); a = Math.min(a, x); c = Math.max(c, x); b = Math.min(b, y); d = Math.max(d, y); } return [a, b, c, d]; };
+  const partnerOf = Q => {
+    const B = basis(Q.n), bq = bbox2(Q, B); let best = null, bo = 0;
+    for (const R of planes) {
+      if (R === Q || dot(R.n, Q.n) > -0.9999) continue;
+      if (Math.abs(-R.d - (Q.d - t)) > 0.03) continue;
+      const br = bbox2(R, B), ov = Math.max(0, Math.min(bq[2], br[2]) - Math.max(bq[0], br[0])) * Math.max(0, Math.min(bq[3], br[3]) - Math.max(bq[1], br[1]));
+      if (ov > bo) { bo = ov; best = R; }
+    }
+    return best;
+  };
+  const panels = [], faceToPanel = new Map();
+  const panelFor = Q => {
+    if (faceToPanel.has(Q.id)) return faceToPanel.get(Q.id);
+    const R = partnerOf(Q); if (R && faceToPanel.has(R.id)) { faceToPanel.set(Q.id, faceToPanel.get(R.id)); return faceToPanel.get(Q.id); }
+    const pn = { id: panels.length, faces: R ? [Q, R] : [Q], area: Q.area, n: Q.n, d: Q.d, partner: !!R };
+    panels.push(pn); faceToPanel.set(Q.id, pn.id); if (R) faceToPanel.set(R.id, pn.id);
+    if (!R) warnings.push('A flat face has no partner face one sheet-thickness away (face #' + Q.id + ').');
+    return pn.id;
+  };
+
+  /* --- bend pieces: one per inner cylinder face, with the two tangent panels --- */
+  const pieces = [];
+  for (const [iid, pr] of pairOf) {
+    const I = pr.I, ends = [[], []];
+    for (const Q of planes) {
+      if (Math.abs(dot(Q.n, I.a)) > 2e-3) continue;
+      if (Math.abs(Math.abs(dot(Q.n, sub(I.c0, mul(Q.n, 0))) - Q.d) - I.r) > 0.05) continue;
+      let shared = 0, angSum = 0;
+      for (const v of I.vs) if (Q.keys.has(key(P(v)))) { shared++; const q = sub(P(v), I.c0), qr = sub(q, mul(I.a, dot(q, I.a))); let ang = Math.atan2(dot(qr, I.cw), dot(qr, I.cu)) - I.a0; ang = ((ang % (2 * PI)) + 3 * PI) % (2 * PI) - PI; angSum += ang; }
+      if (shared < 2) continue;
+      (angSum / shared < I.span / 2 ? ends[0] : ends[1]).push(Q);
+    }
+    if (SM._dbg) console.log('inner', I.id, 'span', (I.span*57.3).toFixed(1), 'ends', ends[0].map(q=>q.id), ends[1].map(q=>q.id));
+    if (!ends[0].length || !ends[1].length) continue; // hole / corner round, not a bend
+    const QA = ends[0].sort((x, y) => y.area - x.area)[0], QB = ends[1].sort((x, y) => y.area - x.area)[0];
+    const pa = panelFor(QA), pb = panelFor(QB);
+    if (pa === pb) continue;
+    // exact end directions / bend angle from the two analytic tangent planes
+    const endDir = Q => { let sm = [0, 0, 0], c = 0; for (const v of I.vs) if (Q.keys.has(key(P(v)))) { sm = add(sm, P(v)); c++; } const q = sub(mul(sm, 1 / c), I.c0), qr = sub(q, mul(I.a, dot(q, I.a))); return norm(dot(Q.n, qr) > 0 ? mul(Q.n, -1) : Q.n) && (dot(mul(Q.n, -1), qr) > 0 ? mul(Q.n, -1) : Q.n); };
+    const eA = endDir(QA), eB = endDir(QB), cr = cross(eA, eB);
+    let th = Math.acos(Math.max(-1, Math.min(1, dot(eA, eB)))), ax = len(cr) > 1e-6 ? norm(cr) : I.a;
+    if (Math.abs(th - I.span) > 0.03) { th = I.span; ax = I.a; }
+    pieces.push({ id: pieces.length, inner: I, outers: [pr.O], panelA: pa, panelB: pb, theta: th, r: I.r, eA, eB, ax });
+  }
+  if (!pieces.length) return { ok: false, error: 'Cylindrical faces were found but none connect two flat flanges, so no bends could be identified.', warnings, faces };
+  // extra outer faces (split bends) -> nearest piece
+  const usedOuter = new Set(pieces.map(p => p.outers[0].id));
+  for (const O of outer) if (!usedOuter.has(O.id)) for (const pc of pieces) if (coaxial(pc.inner, O) && Math.abs(O.r - pc.inner.r - t) < 0.05 && Math.abs(O.span - pc.theta) < 0.02) { pc.outers.push(O); break; }
+
+  /* --- panel graph -> spanning tree from the largest panel --- */
+  const used = new Set(); pieces.forEach(p => { used.add(p.panelA); used.add(p.panelB); });
+  let rootId = [...used].sort((a, b) => panels[b].area - panels[a].area)[0];
+  const adj = panels.map(() => []); pieces.forEach(p => { adj[p.panelA].push(p); adj[p.panelB].push(p); });
+  const seen = new Set([rootId]), queue = [rootId], edges = [], treePieces = new Set();
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const pc of adj[cur]) {
+      const other = pc.panelA === cur ? pc.panelB : pc.panelA;
+      if (seen.has(other)) continue;
+      seen.add(other); queue.push(other); treePieces.add(pc.id);
+      edges.push({ i: edges.length, piece: pc, parent: cur, child: other, parentEnd: pc.panelA === cur ? 0 : 1 });
+    }
+  }
+  const extra = pieces.filter(p => !treePieces.has(p.id));
+  if (extra.length) warnings.push(extra.length + ' bend(s) close a loop (box-like geometry) and cannot be unfolded independently; they are shown in the folded position.');
+  const unreached = [...used].filter(p => !seen.has(p));
+  if (unreached.length) warnings.push('Some flat regions are not connected to the main sheet through bends and are left in place.');
+
+  const model = { ok: true, mesh, nV, faces, panels, pieces, edges, root: rootId, t, warnings, cfgUsed: null, treePieces };
+  assignZones(model, P, Nn, key);
+  return model;
+};
+
+/* ---------- vertex -> zone assignment ---------- */
+function assignZones(m, P, Nn, key) {
+  const nV = m.nV, zT = new Int8Array(nV).fill(-1), zI = new Int32Array(nV).fill(-1);
+  const hash = new Map();
+  const put = (v, type, id) => { zT[v] = type; zI[v] = id; hash.set(key(P(v)), [type, id]); };
+  m.panels.forEach(pn => pn.faces.forEach(f => f.vs.forEach(v => put(v, 0, pn.id))));
+  m.pieces.forEach(pc => { pc.inner.vs.forEach(v => put(v, 1, pc.id)); pc.outers.forEach(o => o.vs.forEach(v => put(v, 1, pc.id))); });
+  const loose = [];
+  for (const f of m.faces) for (const v of f.vs) if (zT[v] < 0) {
+    const h = hash.get(key(P(v)));
+    if (h) { zT[v] = h[0]; zI[v] = h[1]; } else loose.push(v);
+  }
+  // geometric fallback
+  for (const v of loose) {
+    const p = P(v); let got = false;
+    for (const pc of m.pieces) {
+      const I = pc.inner, q = sub(p, I.c0), z = dot(q, I.a), qr = sub(q, mul(I.a, z)), rho = len(qr);
+      if (z < I.zmin - 0.05 || z > I.zmax + 0.05 || rho < I.r - 0.05 || rho > I.r + m.t + 0.05) continue;
+      let ang = Math.atan2(dot(qr, I.cw), dot(qr, I.cu)) - I.a0; ang = ((ang % (2 * PI)) + 2 * PI) % (2 * PI);
+      if (ang <= I.span + 1e-3) { zT[v] = 1; zI[v] = pc.id; got = true; break; }
+    }
+    if (got) continue;
+    let bd = 1e18, bp = 0;
+    for (const pn of m.panels) { if (!pn.faces) continue; for (const f of pn.faces) for (const w of f.vs) { const d = len(sub(P(w), p)); if (d < bd) { bd = d; bp = pn.id; } } }
+    zT[v] = 0; zI[v] = bp;
+  }
+  m.zT = zT; m.zI = zI;
+}
+
+/* =====================================================================
+ *  Kinematics: given K-factor build per-edge frames, per-vertex bend coords
+ * ===================================================================== */
+SM.buildKinematics = function (m, K) {
+  const pos = m.mesh.pos; const P = i => [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]];
+  m.K = K;
+  for (const e of m.edges) {
+    const I = e.piece.inner, th = e.piece.theta;
+    const ax0 = e.piece.ax, eA = e.piece.eA, eB = e.piece.eB;
+    const ep = e.parentEnd === 0 ? eA : eB;
+    const u = e.parentEnd === 0 ? norm(cross(ax0, ep)) : mul(norm(cross(ax0, ep)), -1);
+    const nc = mul(ep, -1), ax = norm(cross(u, nc));
+    e.ep = ep; e.u = u; e.nc = nc; e.ax = ax; e.theta = th; e.rhoN = I.r + K * m.t; e.BA = th * e.rhoN;
+    e.c0 = I.c0; e.E = add(I.c0, mul(ep, e.rhoN));
+    const O0 = pointAt(e, th, e.rhoN, 0, 0);
+    e.FcInv = minv(frame(O0, add(mul(u, Math.cos(th)), mul(nc, Math.sin(th))), sub(mul(nc, Math.cos(th)), mul(u, Math.sin(th))), ax));
+  }
+  const nV = m.nV; m.bF = new Float32Array(nV); m.bEps = new Float32Array(nV); m.bW = new Float32Array(nV);
+  m.edgeOfPiece = new Map(m.edges.map(e => [e.piece.id, e]));
+  for (let v = 0; v < nV; v++) {
+    if (m.zT[v] !== 1) continue;
+    const e = m.edgeOfPiece.get(m.zI[v]); if (!e) continue;
+    const q = sub(P(v), e.c0), w = dot(q, e.ax), qr = sub(q, mul(e.ax, w)), rho = len(qr);
+    let phi = Math.atan2(dot(qr, e.u), dot(qr, e.ep)); phi = Math.max(0, Math.min(e.theta, phi));
+    m.bF[v] = phi / e.theta; m.bEps[v] = e.rhoN - rho; m.bW[v] = w;
+  }
+  // choose "up" so that most bends fold upward in the flat state; orient display frame
+  const T0 = SM.panelTransforms(m, m.edges.map(() => 0));
+  let sum = 0; m.edges.forEach(e => { e.dirRaw = Math.sign(dot(mrot(T0[e.parent], e.nc), m.panels[m.root].n)) || 1; sum += e.dirRaw; });
+  m.up = sum >= 0 ? m.panels[m.root].n : mul(m.panels[m.root].n, -1);
+  m.edges.forEach(e => { e.dir = sum >= 0 ? e.dirRaw : -e.dirRaw; });
+  // bend groups (collinear identical bends = one brake operation)
+  const groups = [];
+  for (const e of m.edges) {
+    const T = T0[e.parent], p0 = mapp(T, e.E), a0 = norm(mrot(T, e.ax));
+    let g = groups.find(g => Math.abs(dot(g.axis, a0)) > 0.9999 && Math.abs(e.theta - g.theta) < 0.01 && Math.abs(e.piece.r - g.r) < 0.02 && e.dir === g.dir && len(cross(sub(p0, g.p0), g.axis)) < 0.1);
+    if (!g) { g = { id: groups.length, edges: [], axis: a0, p0, theta: e.theta, r: e.piece.r, dir: e.dir }; groups.push(g); }
+    g.edges.push(e); e.group = g.id;
+  }
+  m.groups = groups;
+  return m;
+};
+
+function pointAt(e, phi, rho, eps, w) {
+  const s2 = Math.sin(phi / 2), omc = 2 * s2 * s2, c = Math.cos(phi), s = Math.sin(phi);
+  const a = rho * omc + eps * c, b = (rho - eps) * s;
+  return [e.E[0] + e.nc[0] * a + e.u[0] * b + e.ax[0] * w, e.E[1] + e.nc[1] * a + e.u[1] * b + e.ax[1] * w, e.E[2] + e.nc[2] * a + e.u[2] * b + e.ax[2] * w];
+}
+SM.pointAt = pointAt;
+
+/* panel transforms for fold fractions s[i] (0 = flat, 1 = folded) */
+SM.panelTransforms = function (m, s) {
+  const T = new Array(m.panels.length); T[m.root] = I4();
+  for (const e of m.edges) {
+    const al = Math.max(s[e.i] * e.theta, 1e-6), rho = e.BA / al, c = Math.cos(al), sn = Math.sin(al);
+    const O = pointAt(e, al, rho, 0, 0);
+    const Fc = frame(O, add(mul(e.u, c), mul(e.nc, sn)), sub(mul(e.nc, c), mul(e.u, sn)), e.ax);
+    T[e.child] = mmul(T[e.parent], mmul(Fc, e.FcInv));
+  }
+  for (let i = 0; i < T.length; i++) if (!T[i]) T[i] = I4();
+  return T;
+};
+
+/* pose the whole mesh; returns {pos, nor, T}.  `s` = per-edge fraction */
+SM.poseMesh = function (m, s, outPos, outNor, subset) {
+  const T = SM.panelTransforms(m, s), pos = m.mesh.pos, nor = m.mesh.nor, nV = m.nV;
+  const op = outPos || new Float32Array(nV * 3), on = outNor || new Float32Array(nV * 3);
+  const cache = m.edges.map(e => { const al = Math.max(s[e.i] * e.theta, 1e-6); return { al, rho: e.BA / al }; });
+  const cnt = subset ? subset.length : nV;
+  for (let k = 0; k < cnt; k++) {
+    const v = subset ? subset[k] : k;
+    const p = [pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]];
+    let q, nn = null;
+    if (m.zT[v] === 1 && m.edgeOfPiece.has(m.zI[v])) {
+      const e = m.edgeOfPiece.get(m.zI[v]), ca = cache[e.i], f = m.bF[v];
+      q = mapp(T[e.parent], pointAt(e, f * ca.al, ca.rho, m.bEps[v], m.bW[v]));
+      if (!subset) nn = mrot(T[e.parent], rodrigues([nor[3 * v], nor[3 * v + 1], nor[3 * v + 2]], e.ax, f * (ca.al - e.theta)));
+    } else {
+      const pi = m.zT[v] === 0 ? m.zI[v] : (m.pieces[m.zI[v]] ? m.pieces[m.zI[v]].panelA : m.root);
+      q = mapp(T[pi], p); if (!subset) nn = mrot(T[pi], [nor[3 * v], nor[3 * v + 1], nor[3 * v + 2]]);
+    }
+    op[3 * v] = q[0]; op[3 * v + 1] = q[1]; op[3 * v + 2] = q[2];
+    if (nn) { on[3 * v] = nn[0]; on[3 * v + 1] = nn[1]; on[3 * v + 2] = nn[2]; }
+  }
+  return { pos: op, nor: on, T };
+};
+
+/* flat-pattern size (min-area bounding rectangle in the root plane) + per-bend table */
+SM.flatInfo = function (m) {
+  const pose = SM.poseMesh(m, m.edges.map(() => 0));
+  const up = m.up, e1 = norm(cross(up, Math.abs(up[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0])), e2 = cross(up, e1);
+  const pts = []; for (let v = 0; v < m.nV; v++) pts.push([dot([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]], e1), dot([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]], e2)]);
+  let best = null;
+  for (let a = 0; a < 90; a += 0.5) {
+    const c = Math.cos(a * D2R), s = Math.sin(a * D2R); let x0 = 1e18, x1 = -1e18, y0 = 1e18, y1 = -1e18;
+    for (const p of pts) { const x = p[0] * c + p[1] * s, y = -p[0] * s + p[1] * c; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    const A = (x1 - x0) * (y1 - y0); if (!best || A < best.A - 1e-6) best = { A, w: x1 - x0, h: y1 - y0, a };
+  }
+  let zmin = 1e18, zmax = -1e18; for (let v = 0; v < m.nV; v++) { const z = dot([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]], up); zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); }
+  return { width: Math.max(best.w, best.h), height: Math.min(best.w, best.h), flatThickness: zmax - zmin, pose };
+};
+
+SM.bendTable = function (m, cfg) {
+  return m.groups.map((g, gi) => {
+    const th = g.theta, r = g.r, t = m.t, K = m.K;
+    const BA = th * (r + K * t), osb = (r + t) * Math.tan(th / 2), BD = 2 * osb - BA;
+    // bend length = union of axial extents of the group's pieces
+    let L = 0; g.edges.forEach(e => { L += e.piece.inner.zmax - e.piece.inner.zmin; });
+    return { group: g.id, angle: th * R2D, radius: r, bendAllowance: BA, bendDeduction: BD, length: L, dir: g.dir, outsideSetback: osb, pieces: g.edges.length };
+  });
+};
+
+SM.matchMaterial = function (cfg, t, m) {
+  let best = null, bd = 1e9; for (const mt of cfg.materials) { const d = Math.abs(mt.t - t); if (d < bd) { bd = d; best = mt; } }
+  // FIRST field elements (GE-xxxxx files) in 0.125" sheet drawn with a 0.125" inside radius: made with the 35 deg heavy duty punch, which
+  // gives about 0.125" in 0.125" 5052, so the part is unfolded with that radius and K 0.43 (our own parts use the tested 0.080")
+  if (m && SM.isFieldRadius(m)) return Object.assign({}, best, { name: best.name + ' field element', radius: 0.125 * 25.4, k: 0.43, field: true });
+  return best;
+};
+SM.isFieldRadius = function (m) {
+  if (!m || !m.fieldPart || Math.abs(m.t - 3.175) > 0.25 || !m.groups || !m.groups.length) return false;
+  const rs = m.groups.map(g => g.r || 0).sort((a, b) => a - b), med = rs[Math.floor(rs.length / 2)];
+  return Math.abs(med - 3.175) < 0.6;
+};
+SM.materialDelta = (cfg, t) => Math.abs(SM.matchMaterial(cfg, t).t - t);
+
+/* =====================================================================
+ *  PRESS BRAKE PLANNER
+ *  Brake frame: X along the beam, Y front(-) to back(+) (back gauge side), Z up.
+ *  The die V-centre is at Y=0, die top (shoulders) at Z=0, punch descends from +Z.
+ * ===================================================================== */
+const polyArea2 = poly => { let a = 0; for (let i = 0; i < poly.length; i++) { const p = poly[i], q = poly[(i + 1) % poly.length]; a += p[0] * q[1] - q[0] * p[1]; } return a / 2; };
+function pip(poly, y, z) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > z) !== (b[1] > z) && y < (b[0] - a[0]) * (z - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; }
+function distEdges(poly, y, z) { let d = 1e18; for (let i = 0; i < poly.length; i++) { const a = poly[i], b = poly[(i + 1) % poly.length], ex = b[0] - a[0], ez = b[1] - a[1], l2 = ex * ex + ez * ez; let t = l2 ? ((y - a[0]) * ex + (z - a[1]) * ez) / l2 : 0; t = Math.max(0, Math.min(1, t)); d = Math.min(d, Math.hypot(y - a[0] - t * ex, z - a[1] - t * ez)); } return d; }
+function inside(poly, y, z, margin) { return pip(poly, y, z) && distEdges(poly, y, z) > margin; }
+SM._inside = inside;
+
+SM.dieProfile = function (d) { // (y,z) polygon of die material; shoulders at z=0
+  if (d.points && d.points.length >= 3) return d.points.map(q => [q[0], q[1]]);
+  const half = d.v / 2, depth = half / Math.tan(d.angle * D2R / 2), W = d.width / 2, H = d.height;
+  return [[-W, -H], [W, -H], [W, 0], [half, 0], [0, -depth], [-half, 0], [-W, 0]];
+};
+/* Punch outline as (y,z) points with the tip at (0,0): +y toward the back gauge, +z up.  If the punch has measured `points` (mm) they are used as is;
+ * otherwise the outline is built from angle, tip radius, height, body half-width (maxHalfWidth) and, for goosenecks, the throat. */
+SM.punchPoints = function (p) {
+  if (p.points && p.points.length >= 3) { const sg = p.throat && p.reliefBack ? -1 : 1; return p.points.map(q => [sg * q[0], q[1]]); }
+  const ha = p.angle * D2R / 2, hw = Math.min(p.maxHalfWidth, p.height * Math.tan(ha)), hz = hw / Math.tan(ha), r = p.tipRadius;
+  if (!p.throat) return [[-r, 0], [r, 0], [hw, hz], [hw, p.height], [-hw, p.height], [-hw, hz]];
+  const th = p.throat, hf = hw + 12; // gooseneck: body set back from the tip, relief on the +Y side
+  return [[-r, 0], [r, 0], [hw, hz], [hw - th * 0.6, hz + 8], [hw - th, hz + th * 0.9], [hw - th, p.height], [-hf, p.height], [-hf, hz + 10], [-hw, hz]];
+};
+SM.punchProfile = function (p, tipZ) { return SM.punchPoints(p).map(q => [q[0], q[1] + tipZ]); };
+
+/* pre-pick a decimated sample of mesh vertices for collision work */
+SM.collisionSample = function (m, maxN) {
+  const seen = new Map(), out = [], pos = m.mesh.pos;
+  for (let v = 0; v < m.nV; v++) { const k = Math.round(pos[3 * v] / 0.5) + ',' + Math.round(pos[3 * v + 1] / 0.5) + ',' + Math.round(pos[3 * v + 2] / 0.5); if (!seen.has(k)) { seen.set(k, 1); out.push(v); } }
+  if (out.length <= maxN) return out;
+  const step = out.length / maxN, r = []; for (let i = 0; i < maxN; i++) r.push(out[Math.floor(i * step)]); return r;
+};
+
+/* Pose the part in the brake for bend-group `g`, with set `formed` (Set of group ids already folded),
+ * progress sg in [0,1], side flip (0/1).  Returns brake-frame positions for the vertex list `vl`. */
+SM.brakePose = function (m, g, formed, sg, flip, cfgDie, vl, extraSpringback) {
+  const s = m.edges.map(e => (formed.has(e.group) ? 1 : 0));
+  g.edges.forEach(e => { s[e.i] = sg; });
+  const pose = vl.length ? SM.poseMesh(m, s, m._tp || (m._tp = new Float32Array(m.nV * 3)), m._tn || (m._tn = new Float32Array(m.nV * 3)), vl) : SM.poseMesh(m, s), e0 = g.edges[0], Tp = pose.T[e0.parent];
+  const al = Math.max(sg * e0.theta, 1e-6), rho = e0.BA / al, half = al / 2, ch = Math.cos(half), sh = Math.sin(half);
+  const O = pointAt(e0, half, rho, 0, 0), u = add(mul(e0.u, ch), mul(e0.nc, sh)), nn = sub(mul(e0.nc, ch), mul(e0.u, sh));
+  const Fmid = mmul(Tp, frame(O, u, nn, e0.ax));
+  const inv = minv(Fmid);
+  // outer-surface rise above the apex at the shoulder (Y = V/2)
+  const t = m.t, K = m.K, Ro = rho + (1 - K) * t, vh = cfgDie.v / 2;
+  let rise; const ye = Ro * Math.sin(al / 2);
+  if (al < 1e-5) rise = 0; else if (vh <= ye) rise = Ro - Math.sqrt(Math.max(0, Ro * Ro - vh * vh)); else rise = Ro * (1 - Math.cos(al / 2)) + (vh - ye) * Math.tan(al / 2);
+  const zOrigin = (1 - K) * t - rise;
+  const sgn = flip ? -1 : 1;
+  const toBrake = p => { const q = mapp(inv, p); return [sgn * q[2], sgn * q[0], q[1] + zOrigin]; };
+  const toBrakeDir = d => { const q = mrot(inv, d); return [sgn * q[2], sgn * q[0], q[1]]; };
+  const pts = vl.map(v => toBrake([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]]));
+  return { pts, zOrigin, innerApexZ: zOrigin + K * t, pose, toBrake, toBrakeDir, rise, inv, sgn };
+};
+
+/* Choose punch/die segments (cheapest combination whose length covers the bend). */
+/* Tool stacks that cover a bend, best first. Fewer pieces wins (a single 8 in tool beats 4+2+1: quicker to set up and no seams
+ * between segments), with a small charge for every inch of extra length. Returns [{length, parts:[in...], count}]. */
+/* The Titan's punch holder (team CAD, Titan25T_PunchHolder): mount bar + clamp plates along the ram, and 10 clamp-screw handles on the
+ * operator side. Coordinates: x along the beam from the holder centre, y front(-)/back(+), zt height above the tip of the
+ * 30 deg narrow acute punch, whose shoulder (punch height) is 119.9 mm. Handles 'up' as modelled; 'down' = turned half a turn about the screw. */
+SM.HOLDER = {
+  len: 420.3, mount: [[6.3, 119.7], [18.9, 119.7], [18.9, 184.4], [-9.2, 184.4], [-9.2, 159.0], [-3.7, 159.0], [-3.7, 154.5], [-2.6, 154.5], [-2.6, 135.5], [6.3, 135.5]],
+  plate: [-14.6, -3.6, 118.1, 157.9], handleX: [400.07, 311.17, 222.27, 133.37, 44.47, -44.43, -133.33, -222.23, -311.13, -400.03],
+  axisZ: 145.0, screw: [-45.6, 5.2, 5.4], hub: [-30.1, -14.6, 6.8], lever: { a: [-33.8, 145.1], b: [-55.8, 205.1], r: 9.5 }, half: 9.5
+};
+/* The machine under and behind the T-slot base, from the team's CAD (T-SlotBase.stp):
+ *  - a 1" thick bed plate standing under the middle of the T-slot base, 9.25" deep;
+ *  - two 1" side frames at 14.55"..15.55" either side of the bed centre, behind the die (the back), with a C-shaped throat
+ *    that is 5.43" deep behind the die centre and runs from 2.69" below the base top to 6.56" above it.
+ * Frame outline is [y back from the die centre, h above the top of the T-slot base] mm. */
+SM.FRAME = (() => {
+  const P = [[12.7, -335.0], [12.7, -68.3]];
+  for (let i = 0; i <= 8; i++) { const a = -Math.PI / 2 - Math.PI / 2 * i / 8; P.push([-(-87.1 + 50.8 * Math.cos(a)), (12.7 + 50.8 * Math.sin(a)) - 30.2]); }   // throat fillet, bottom
+  for (let i = 0; i <= 8; i++) { const a = Math.PI - Math.PI / 2 * i / 8; P.push([-(-87.1 + 50.8 * Math.cos(a)), (146.0 + 50.8 * Math.sin(a)) - 30.2]); }     // throat fillet, top
+  P.push([33.2, 166.6], [33.2, 268.2], [393.7, 268.2], [393.7, -335.0]);
+  return { poly: P, xIn: 369.5, xOut: 394.9, plateHalf: 12.7, plateDepth: 234.9, throat: 137.9 };
+})();
+/* Bed plate and side frames: x along the bed from the bed centre, y back(+), z up (die shoulders at 0), H = die height, bt = base height. */
+SM.frameHit = function (dx, y, z, H, bt) {
+  const F = SM.FRAME, ax = Math.abs(dx), zb = z + H;   // zb: height above the top of the T-slot base
+  if (ax < 420.29 && Math.abs(y) < F.plateHalf - 0.35 && zb < -bt + 0.35 && zb > -bt - F.plateDepth) return 'the machine bed plate under the T-slot base';
+  if (ax > F.xIn + 0.35 && ax < F.xOut - 0.35 && y > F.plateHalf && zb < 268.2 && zb > -335 && inside(F.poly, y, zb, 0.35)) return 'the machine side frame (' + (dx < 0 ? 'left' : 'right') + ')';
+  return null;
+};
+SM.holderHit = function (x, y, zt, down) {
+  const H = SM.HOLDER; if (Math.abs(x) > H.len || zt < 75 || zt > 215 || y < -66 || y > 20) return null;
+  if (zt >= 118 && (pip(H.mount, y, zt) || (y >= H.plate[0] && y <= H.plate[1] && zt >= H.plate[2] && zt <= H.plate[3]))) return 'the punch holder';
+  let near = false; for (let i = 0; i < 10; i++) if (Math.abs(x - H.handleX[i]) < H.half) { near = true; break; } if (!near) return null;
+  const dz = zt - H.axisZ;
+  if (y >= H.screw[0] && y <= H.screw[1] && Math.abs(dz) <= H.screw[2]) return 'a punch clamp handle';
+  if (y >= H.hub[0] && y <= H.hub[1] && Math.abs(dz) <= H.hub[2]) return 'a punch clamp handle';
+  const a = H.lever.a, b = down ? [H.lever.b[0], 2 * H.axisZ - H.lever.b[1]] : H.lever.b, vx = b[0] - a[0], vz = b[1] - a[1], t = Math.max(0, Math.min(1, ((y - a[0]) * vx + (zt - a[1]) * vz) / (vx * vx + vz * vz)));
+  if (Math.hypot(a[0] + vx * t - y, a[1] + vz * t - zt) <= H.lever.r) return 'a punch clamp handle' + (down ? ' (turned down)' : '');
+  return null;
+};
+/* What a point of the part (brake coordinates) runs into for a chosen setup, or null. Used to show collisions in the simulator. */
+SM.obstacleHit = function (cfg, ev, b, tip, x, y, z) {
+  const mach = cfg.machine, die = ev.die, pu = b.punch, lay = b.layout, L = ev.stack ? ev.stack.length : 50;
+  const iv = lay && lay.intervals ? lay.intervals : [[b.xc - L / 2, b.xc + L / 2]], div = lay && lay.dieIntervals ? lay.dieIntervals : iv;
+  const inI = (I, x) => I.some(q => x >= q[0] && x <= q[1]);
+  const c = b._obs || (b._obs = { dieP: SM.dieProfile(die) }); if (c.tip !== tip) { c.tip = tip; c.pun = SM.punchProfile(pu, tip); }
+  const tcm = (Math.min(...div.map(q => q[0])) + Math.max(...div.map(q => q[1]))) / 2, th = mach.tableHalf || 30, bh = mach.bedHalf || 420.29, bt = mach.baseH || 30.23, sh = mach.slotHalf || 6.92, sd = mach.slotDepth || 13.34;
+  if (Math.abs(x - tcm) < bh && Math.abs(y) < th) {
+    if (z < -die.height + 0.35 && z > -die.height - bt) { const inSlot = Math.abs(y) < sh && z > -die.height - sd; if (!(inSlot && inI(div, x))) return 'the T-slot base'; }
+  }
+  { const fh = SM.frameHit(x - tcm, y, z, die.height, bt); if (fh) return fh; }
+  const zb = -die.height - bt + 21.97, BX = [-381, -228.6, -76.2, 76.2, 228.6, 381];
+  if (Math.abs(z - zb) < 6.6 && y < -(th - 0.5) && y > -(th + 8.4)) for (let q = 0; q < 6; q++) if (Math.abs(x - tcm - BX[q]) < 6.6) return 'a die clamp bolt';
+  if (inI(div, x) && inside(c.dieP, y, z, 0.35)) return 'the die';
+  if (inI(iv, x) && inside(c.pun, y, z, 0.35)) return 'the punch';
+  const hh = SM.holderHit(x - tcm, y, z - tip - pu.height + 119.9, !!mach.handlesDown); if (hh) return hh;
+  return null;
+};
+SM.TOOL_PIECE_COST = 1.0; SM.TOOL_EXTRA_PER_IN = 0.3;
+/* Tool inventory: each punch and die lists the lengths on hand (inches, one entry per piece); a tool without a list uses cfg.segments.
+ * Planned pieces (cfg.plannedSegments, when "planned" is ticked) are added to every tool. */
+SM.poolFor = function (cfg, tool) { return ((tool && tool.segments && tool.segments.length) ? tool.segments : cfg.segments).concat(cfg.usePlanned ? cfg.plannedSegments || [] : []).map(x => +x); };
+SM.poolIntersect = function (a, b) { const rest = b.slice(), out = []; a.forEach(x => { const i = rest.findIndex(y => Math.abs(y - x) < 0.01); if (i >= 0) { out.push(x); rest.splice(i, 1); } }); return out; };
+SM.poolHas = function (pool, parts) { const rest = pool.slice(); for (const q of parts) { const i = rest.findIndex(h => Math.abs(h - q) < 0.01); if (i < 0) return false; rest.splice(i, 1); } return true; };
+SM.toolStacks = function (cfg, bendLen, pool) {
+  pool = pool || SM.poolFor(cfg, null);
+  // distinct lengths with their counts: combinations are enumerated by count, so a large inventory stays quick
+  const kinds = []; pool.map(x => +(+x).toFixed(3)).sort((a, b) => b - a).forEach(x => { const k = kinds.find(q => Math.abs(q.len - x) < 0.001); if (k) k.n++; else kinds.push({ len: x, n: 1 }); });
+  const seen = new Map();
+  // shop practice: pieces may be spread with a gap (up to stackGapMax each) to reach an odd length, and the stack may stop a little
+  // short of the bend ends (stackShortMax in total, i.e. about 1/8 in of unpunched flange at each side works fine)
+  const gapMax = (cfg.stackGapMax != null ? cfg.stackGapMax : 0.25) * 25.4, shortMax = (cfg.stackShortMax != null ? cfg.stackShortMax : 0.375) * 25.4;
+  const cnt = new Array(kinds.length).fill(0);
+  const memoKey = Math.round(bendLen * 10) + '|' + pool.join(',') + '|' + gapMax + '|' + shortMax;
+  SM._stkMemo = SM._stkMemo || new Map(); if (SM._stkMemo.has(memoKey)) return SM._stkMemo.get(memoKey);
+  const rec = (i, sum, c) => {
+    if (i === kinds.length || sum >= bendLen - 0.01) {   // once the pieces cover the bend, adding more only makes it worse
+      if (!c) return; const gapRoom = (c - 1) * gapMax;
+      if (sum + gapRoom + shortMax + 0.01 < bendLen) return;
+      const gap = c > 1 ? Math.min(gapMax, Math.max(0, (bendLen - sum) / (c - 1))) : 0, len = sum + gap * (c - 1), short = Math.max(0, bendLen - len);
+      const parts = []; kinds.forEach((k, j) => { for (let q = 0; q < cnt[j]; q++) parts.push(k.len); });
+      const key = parts.join('+'), score = c * SM.TOOL_PIECE_COST + Math.max(0, len - bendLen) / 25.4 * SM.TOOL_EXTRA_PER_IN + (gap > 0.01 ? 0.15 : 0) + short / 25.4 * 0.8;
+      const g3 = +(gap / 25.4).toFixed(3);
+      if (!seen.has(key) || seen.get(key).score > score) seen.set(key, { length: len, parts, count: c, score, gap: g3 > 0.001 ? g3 : 0 });
+      return;
+    }
+    for (let q = 0; q <= kinds[i].n; q++) { cnt[i] = q; rec(i + 1, sum + q * kinds[i].len * 25.4, c + q); if (c + q > 8) break; }
+    cnt[i] = 0;
+  };
+  rec(0, 0, 0);
+  const res = [...seen.values()].sort((a, b) => a.score - b.score || a.length - b.length);
+  if (SM._stkMemo.size > 2000) SM._stkMemo.clear(); SM._stkMemo.set(memoKey, res); return res;
+};
+SM.toolStack = function (cfg, bendLen, pool) { const l = SM.toolStacks(cfg, bendLen, pool); return l.length ? { length: l[0].length, parts: l[0].parts, gap: l[0].gap } : null; };
+SM.shortMax = cfg => (cfg.stackShortMax != null ? cfg.stackShortMax : 0.375) * 25.4;
+
+SM.longEdges = function (m) {   // indices (into the edge list) of mesh edges longer than 3 mm in the flat state: points are sampled along these
+  if (m._longE) return m._longE;
+  const E = SM.edgeList(m), p = m.mesh.pos, r = [];
+  for (let k = 0; k < E.length; k += 2) { const a = E[k], c = E[k + 1]; if (Math.hypot(p[3 * a] - p[3 * c], p[3 * a + 1] - p[3 * c + 1], p[3 * a + 2] - p[3 * c + 2]) >= 3) r.push(k); }
+  return (m._longE = Int32Array.from(r));
+};
+SM.edgeList = function (m) {
+  if (m._edgeList) return m._edgeList;
+  const seen = new Set(), ea = [], idx = m.mesh.idx;
+  for (let i = 0; i < idx.length; i += 3) for (let k = 0; k < 3; k++) { const a = idx[i + k], c = idx[i + (k + 1) % 3], lo = Math.min(a, c), hi = Math.max(a, c), key = lo * 4194304 + hi; if (!seen.has(key)) { seen.add(key); ea.push(lo, hi); } }
+  return (m._edgeList = Int32Array.from(ea));
+};
+
+/* Where the back gauge sits for a part posed flat in the brake: R (die centre to riser face), the leg toward you, and the finger X positions.
+ * P = [x (relative to the bend centre), y, z] points; fingers are 2 in wide, so they cannot sit closer than that. */
+/* Panels that earlier bends have tilted to some angle other than 90 degrees (an angled flange), including everything hanging off them */
+SM.tiltedPanels = function (m, formed) {
+  const key = [...formed].sort().join(','); m._tilt = m._tilt || {}; if (m._tilt[key]) return m._tilt[key];
+  const out = new Set(), kids = {}; m.edges.forEach(ed => (kids[ed.parent] = kids[ed.parent] || []).push(ed));
+  const add = p => { if (out.has(p)) return; out.add(p); (kids[p] || []).forEach(ed => add(ed.child)); };
+  m.edges.forEach(ed => { if (formed.has(ed.group) && Math.abs(m.groups[ed.group].theta * R2D - 90) > 1) add(ed.child); });
+  return (m._tilt[key] = out);
+};
+SM.fingerRef = function (P, mach, zlo, zhi) {
+  const zc = zhi != null ? zhi : mach.fingerHeight, zl = zlo != null ? zlo : -0.5, fwid = mach.fingerWidth || 50.8, half = fwid / 2; let R = 0, front = 0;
+  P.forEach(p => { if (p[2] <= zc && p[2] > zl) { if (p[1] > R) R = p[1]; if (-p[1] > front) front = -p[1]; } });
+  const contact = []; P.forEach(p => { if (p[2] <= zc && p[2] > zl && p[1] > R - 1.0) contact.push(p[0]); });
+  let fingers = [];
+  if (contact.length) {
+    contact.sort((a, b) => a - b);
+    const gs = []; let st = contact[0], pv = contact[0]; for (let i = 1; i < contact.length; i++) { if (contact[i] - pv > 6) { gs.push([st, pv]); st = contact[i]; } pv = contact[i]; } gs.push([st, pv]);
+    const lo = contact[0], hi = contact[contact.length - 1], span = hi - lo, mid = (lo + hi) / 2, ins = Math.max(half, Math.min(25.4, 0.2 * span));
+    if (span <= fwid) fingers = [mid];
+    else if (span < 2 * fwid) fingers = [mid - half, mid + half];
+    else if (gs.length >= 2) { const c0 = (gs[0][0] + gs[0][1]) / 2, c1 = (gs[gs.length - 1][0] + gs[gs.length - 1][1]) / 2; fingers = [Math.max(c0, lo + half), Math.min(c1, hi - half)]; }
+    else fingers = [lo + ins, hi - ins];
+  }
+  return { R, front, fingers };
+};
+
+/* Several separate tool blocks (one per flange) built from the segments you own: every segment goes to at most one block.
+ * Returns {lens:[block length mm], parts:[segment inches...], blocks:[[segment inches]]} with the least total length, or null. */
+SM.toolBlocks = function (cfg, lens, pool) {
+  // at most two of each length and ten pieces in all are considered (the search grows fast with the number of pieces)
+  pool = (pool || SM.poolFor(cfg, null)).slice().sort((a, b) => a - b); { const keep = [], c = {}; pool.forEach(x => { const k2 = x.toFixed(3); c[k2] = (c[k2] || 0) + 1; if (c[k2] <= 2 && keep.length < 10) keep.push(x); }); pool = keep; }
+  const key = lens.map(x => Math.round(x)).join(',') + '|' + pool.join(',');
+  SM._blkMemo = SM._blkMemo || {}; if (key in SM._blkMemo) return SM._blkMemo[key];
+  const segs = pool.map(x => x * 25.4), n = segs.length, k = lens.length;
+  let best = null; const asg = new Array(n).fill(0), sums = new Array(k).fill(0);
+  const rec = i => {
+    if (i === n) { if (sums.every((v, j) => v + 0.01 >= lens[j])) { const tot = sums.reduce((a, b) => a + b, 0), cnt = asg.filter(x => x).length; if (!best || tot < best.tot - 0.01 || (Math.abs(tot - best.tot) < 0.01 && cnt < best.cnt)) best = { tot, cnt, asg: asg.slice(), sums: sums.slice() }; } return; }
+    asg[i] = 0; rec(i + 1);
+    for (let j = 0; j < k; j++) { asg[i] = j + 1; sums[j] += segs[i]; rec(i + 1); sums[j] -= segs[i]; }
+    asg[i] = 0;
+  };
+  rec(0);
+  const res = best ? { lens: best.sums, blocks: best.sums.map((_, j) => segs.filter((_, i) => best.asg[i] === j + 1).map(x => +(x / 25.4).toFixed(3)).sort((a, b) => b - a)), parts: segs.filter((_, i) => best.asg[i]).map(x => +(x / 25.4).toFixed(3)).sort((a, b) => b - a) } : null;
+  SM._blkMemo[key] = res; return res;
+};
+
+/* Evaluate one bend operation. Returns {ok, best:{flip,R,fingers,punch,reasons,soft,depth,...}, tons, stack} */
+SM.evaluateBend = function (m, cfg, g, formed, opts) {
+  const r = SM.evaluateBend0(m, cfg, g, formed, opts);
+  if (r.ok || (opts && (opts.stack || opts.dieStack || opts.punchStack)) || !r.span) return r;
+  // the preferred (fewest pieces) stack does not work here: try the next ones, e.g. a shorter stack that does not overhang into the part
+  const alts = SM.toolStacks(cfg, r.span, r.pool).slice(1, 6);
+  for (const a of alts) { const r2 = SM.evaluateBend0(m, cfg, g, formed, { stack: { length: a.length, parts: a.parts, gap: a.gap } }); if (r2.ok) { r2.forcedStack = false; r2.altStack = true; return r2; } }
+  // last resort: the other dies in the library (a different V changes the inside radius, so the step card says so)
+  if (!cfg.forceDie && !cfg._dieTry) for (const d of cfg.dies) {
+    if (r.die && d.id === r.die.id) continue;
+    const c2 = Object.assign({}, cfg, { forceDie: d.id, _dieTry: true }), r2 = SM.evaluateBend(m, c2, g, formed, opts);
+    if (r2.ok) { r2.dieFallback = { from: r.die, to: d }; r2.best.layoutPen = (r2.best.layoutPen || 0) + 10; return r2; }
+  }
+  return r;
+};
+SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
+  opts = opts || {};
+  const mat = SM.matchMaterial(cfg, m.t, m) || cfg.materials[1];
+  const die = cfg.dies.find(d => d.id === (cfg.forceDie || mat.die)) || cfg.dies.find(d => d.id === mat.die) || cfg.dies[0];
+  const mach = cfg.machine, vl = opts.sample || (m.sample = m.sample || SM.collisionSample(m, 500));
+  const thetaDeg = g.theta * R2D;
+  let Ltot = 0; g.edges.forEach(e => { Ltot += e.piece.inner.zmax - e.piece.inner.zmin; });
+  const out = { ok: false, options: [], mat, die, length: Ltot };
+  const tons = 1.42 * cfg.uts * m.t * m.t * Ltot / die.v / 8896.44; out.tons = tons;   // air-bend estimate
+  const dieP = SM.dieProfile(die);
+  const springDeg = mat.springback || 0, samples = [0, 0.25, 0.5, 0.75, 1.0].concat(springDeg ? [1 + springDeg / thetaDeg] : []);
+  const commons = [0, 1].map(flip => {
+    const cm = { flip, reasons: [], soft: [] };
+    const p0 = SM.brakePose(m, g, formed, 0, flip, die, vl);
+    // X extent of the bend zone of every edge in this group (all vertices, brake frame)
+    const pA = SM.brakePose(m, g, formed, 0, flip, die, []), PP = pA.pose.pos, iv = g.edges.map(() => [1e18, -1e18]);
+    for (let v = 0; v < m.nV; v++) if (m.zT[v] === 1) { const k = g.edges.findIndex(e => e.piece.id === m.zI[v]); if (k >= 0) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); if (q[0] < iv[k][0]) iv[k][0] = q[0]; if (q[0] > iv[k][1]) iv[k][1] = q[0]; } }
+    const ok = iv.filter(q => q[0] < q[1]).sort((a, b) => a[0] - b[0]);
+    let xlo, xhi;
+    if (ok.length) { xlo = ok[0][0]; xhi = Math.max(...ok.map(q => q[1])); }
+    else { const bendV = []; vl.forEach((v, i) => { if (m.zT[v] === 1 && g.edges.some(e => e.piece.id === m.zI[v])) bendV.push(p0.pts[i]); }); xlo = 1e18; xhi = -1e18; (bendV.length ? bendV : p0.pts).forEach(p => { xlo = Math.min(xlo, p[0]); xhi = Math.max(xhi, p[0]); }); ok.push([xlo, xhi]); }
+    const cl = []; ok.forEach(q => { const last = cl[cl.length - 1]; if (last && q[0] - last[1] < 3) last[1] = Math.max(last[1], q[1]); else cl.push([q[0], q[1]]); });
+    const xc = (xlo + xhi) / 2; cm.xc = xc; cm.xlo = xlo; cm.xhi = xhi; cm.clusters = cl;
+    { // flanges formed earlier that stand up/down right beyond one end of the bend line: keep the tooling from sticking out on that side
+      let wl = false, wr = false; p0.pts.forEach(p => { if (Math.abs(p[2]) > m.t + 2 && Math.abs(p[1]) < 60) { if (p[0] < xlo + 0.5 && p[0] > xlo - 40) wl = true; if (p[0] > xhi - 0.5 && p[0] < xhi + 40) wr = true; } });
+      cm.wallL = wl; cm.wallR = wr;
+    }
+    const fr = SM.fingerRef(p0.pts.map(p => [p[0] - xc, p[1], p[2]]), mach), R = fr.R, front = fr.front, fingers = fr.fingers;
+    cm.R = R; cm.fingers = fingers; cm.frontLeg = front; cm.backLeg = R;
+    { // does the back gauge end up touching a flange that is sloped (neither flat like the sheet on the die nor standing straight up or down)?
+      // The finger then meets an edge or corner of a sloped face and the flange length comes out wrong, so the planner avoids it.
+      if (formed.size) {
+        let Rf = -1e9; const band = [];
+        for (let v = 0; v < m.nV; v++) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); if (q[2] <= mach.fingerHeight && q[2] > -0.5) { band.push(v, q[1]); if (q[1] > Rf) Rf = q[1]; } }
+        const cp = new Set(); for (let k = 0; k < band.length; k += 2) { const v = band[k]; if (band[k + 1] > Rf - 1.0) cp.add(m.zT[v] === 0 ? m.zI[v] : m.pieces[m.zI[v]].panelA); }
+        { // registered on material that is still flat with this bend? (no formed bend between the gauge edge and the bend line:
+          // a folded face against the back stop stacks up the tolerance of the earlier bend)
+          const gid = g.id, island = new Set(), stk = [...cp]; stk.forEach(q => island.add(q));
+          while (stk.length) { const q = stk.pop(); for (const e of m.edges) { if (formed.has(e.group) || e.group === gid) continue; const o = e.parent === q ? e.child : e.child === q ? e.parent : null; if (o != null && !island.has(o)) { island.add(o); stk.push(o); } } }
+          if (!g.edges.some(e => island.has(e.parent) || island.has(e.child))) cm.foldedContact = true;
+        }
+        for (const pn of cp) {
+          const pts = []; for (let v = 0; v < m.nV; v++) if (m.zT[v] === 0 && m.zI[v] === pn) pts.push(pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]));
+          if (pts.length < 3) continue;
+          let c = [0, 0, 0]; pts.forEach(p => { c = add(c, p); }); c = mul(c, 1 / pts.length);
+          const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; pts.forEach(p => { const d = sub(p, c); for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i][j] += d[i] * d[j]; });
+          const E = eig3(C), nrm = norm(E.vecs[0]);
+          if (Math.abs(nrm[2]) < 0.9986 && Math.abs(nrm[2]) > 0.052) { cm.angledContact = true; cm.angledPanel = pn; break; }
+        }
+      }
+    }
+    const minFlange = die.v * 0.5 + m.t;
+    if (R < minFlange) cm.reasons.push('back leg ' + (R / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
+    if (front < minFlange) cm.reasons.push('front leg ' + (front / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
+    if (R > mach.rMax) cm.soft.push('back gauge reach ' + (R / 25.4).toFixed(2) + '" exceeds X travel ' + (mach.rMax / 25.4).toFixed(1) + '"');
+    return cm;
+  });
+  // one continuous tool stack must cover the whole span of the bend line (several edges on one line, e.g. a flange at each end of a part)
+  const span = Math.max(Ltot, commons[0].xhi - commons[0].xlo); out.span = span;
+  const forced = opts.stack && opts.stack.length + SM.shortMax(cfg) + 0.01 >= span ? opts.stack : null;   // reuse a longer stack already in the brake (saves a tool change)
+  // the punch stack and the die stack need not be the same length: a wider die (or a wider punch) already in the brake can stay
+  // heavy-radius parts: drawn with a 0.125" inside radius, or a FIRST field element (GE-xxxxx file, 0.125" sheet) with a large radius.
+  // They get the heavy duty punch, and the 88 deg gooseneck when the heavy duty cannot clear (no gooseneck has the 0.125" tip; the 88 is the best fit)
+  const heavyPart = (g.r || 0) >= 2.5 || (!!m.fieldPart && Math.abs(m.t - 3.175) < 0.25 && (g.r || 0) >= 2.0);
+  // the pieces both the die and the punch most likely to be used have on hand: stacks are made from these
+  const prefPunch = (cfg.forcePunch && cfg.punches.find(p => p.id === cfg.forcePunch)) || cfg.punches.find(p => heavyPart ? p.heavy : (p.primary && !p.heavy)) || cfg.punches[0];
+  const pool = SM.poolIntersect(SM.poolFor(cfg, die), SM.poolFor(cfg, prefPunch)); out.pool = pool;
+  const natural = forced || opts.base || SM.toolStack(cfg, span, pool);
+  let stack = natural, dieStackF = null;
+  if (!forced && natural && opts.dieStack && opts.dieStack.length > natural.length + 0.01) dieStackF = opts.dieStack;
+  if (!forced && natural && opts.punchStack && opts.punchStack.length > natural.length + 0.01) { stack = opts.punchStack; dieStackF = natural; out.punchWide = true; }
+  out.stack = stack; out.forcedStack = !!forced; out.dieStack = dieStackF || null;
+  const clusterLens = commons[0].clusters.map(q => q[1] - q[0]);
+  const splitSet = !forced && !dieStackF && commons[0].clusters.length >= 2 && commons[0].clusters.length <= 3 ? SM.toolBlocks(cfg, clusterLens, pool) : null;
+  if ((!stack || stack.length > mach.bedLength + 1) && !splitSet) { out.best = { flip: 0, reasons: ['no combination of your tool segments covers a ' + (span / 25.4).toFixed(2) + '" bend'], soft: [], punch: cfg.punches[0] }; return out; }
+  const hl = stack ? stack.length / 2 : 0;
+  // Tool layouts. shift: the stack/blocks may be centred on the bend or slid so the extra length sticks out one side only.
+  // 'split': separate blocks, one per flange (needs qty of segments, e.g. two 2 in), with a clear gap between them for walls formed earlier.
+  const SHIFT_PEN = 2, SPLIT_PEN = 3;
+  const layouts = cm => {
+    const L = [];
+    if (stack && stack.length <= mach.bedLength + 1) {
+      const slack = stack.length - (cm.xhi - cm.xlo);
+      const prefSide = slack >= 1 && cm.wallL !== cm.wallR ? (cm.wallL ? 'left' : 'right') : null;   // part goes to the end of the tools next to the formed flange
+      [0, 'left', 'right'].forEach(sh => { if (sh && slack < 1) return; const off = !sh ? 0 : (sh === 'left' ? 1 : -1) * slack / 2, tc = cm.xc + off;
+        const pref = !!prefSide && sh === prefSide, demote = !!prefSide && !sh;
+        const base = { kind: 'single', shift: sh || null, toolOff: off, slack, intervals: [[tc - hl, tc + hl]], blocks: [{ c: off, len: stack.length }], pen: pref ? 0 : demote ? 1 : sh ? SHIFT_PEN : 0, pref, demote };
+        if (!dieStackF) { L.push(base); return; }
+        const dl = dieStackF.length, dh = dl / 2, seen = [];   // die centred on the punch or on the bend, or lined up with an end of the punch or of the bend; it must sit under the whole bend
+        [['centre', tc], ['centre', cm.xc], ['left', tc - hl + dh], ['right', tc + hl - dh], ['left', cm.xlo + dh], ['right', cm.xhi - dh]].forEach(([dw, dc], i) => {
+          if (dc - dh > cm.xlo + SM.shortMax(cfg) / 2 + 0.5 || dc + dh < cm.xhi - SM.shortMax(cfg) / 2 - 0.5 || seen.some(x => Math.abs(x - dc) < 0.5)) return; seen.push(dc);
+          L.push(Object.assign({}, base, { dieIntervals: [[dc - dh, dc + dh]], dieBlocks: [{ c: dc - cm.xc, len: dl }], dieAlign: dw, pen: base.pen + (dw === 'centre' ? 0 : 0.3) }));
+        });
+      });
+    }
+    if (splitSet) {
+      const cl = cm.clusters, n = cl.length, opts = cl.map((q, i) => { const B = splitSet.lens[cm.flip ? n - 1 - i : i] || splitSet.lens[i], sl = B - (q[1] - q[0]); const o = [{ sh: 0, c: (q[0] + q[1]) / 2 }]; if (sl >= 1) { o.push({ sh: 'left', c: q[0] + B / 2 }); o.push({ sh: 'right', c: q[1] - B / 2 }); } return { B, o }; });
+      const rec = (i, pick) => { if (i === n) { L.push({ kind: 'split', split: true, shift: null, toolOff: 0, slack: 0, intervals: pick.map((x, j) => [x.c - opts[j].B / 2, x.c + opts[j].B / 2]), blocks: pick.map((x, j) => ({ c: x.c - cm.xc, len: opts[j].B })), parts: splitSet.parts, pen: SPLIT_PEN + (pick.some(x => x.sh) ? 1 : 0), blockShifts: pick.map(x => x.sh) }); return; } opts[i].o.forEach(x => rec(i + 1, pick.concat([x]))); };
+      rec(0, []);
+    }
+    return L;
+  };
+  const runPunch = (pu, kinds) => {
+    const res = [];
+    commons.forEach(cm => layouts(cm).filter(l => kinds(l)).forEach(lay => {
+      const op = Object.assign({}, cm, { reasons: cm.reasons.slice(), soft: cm.soft.slice(), punch: pu, xc: cm.xc, shift: lay.shift, toolOff: lay.toolOff, slack: lay.slack, split: !!lay.split, toolBlocks: lay.blocks, dieBlocks: lay.dieBlocks || null, dieAlign: lay.dieAlign || null, layoutPen: lay.pen, layout: lay });
+      if (thetaDeg > 180 - pu.angle + 3) op.reasons.push(pu.name + ' cannot form ' + thetaDeg.toFixed(0) + '° (max ' + (180 - pu.angle) + '°)');
+      const dIv = lay.dieIntervals || lay.intervals;
+      const tcm = (Math.min(...dIv.map(q => q[0])) + Math.max(...dIv.map(q => q[1]))) / 2;   // the tool stack sits at the middle of the bed
+      let coll = null, deepest = 0; const tips = [];
+      for (const sg of samples) {
+        if (coll) break;
+        const pz = SM.brakePose(m, g, formed, sg, cm.flip, die, vl), tip = pz.innerApexZ; deepest = Math.min(deepest, tip); tips.push(tip);
+        const pun = SM.punchProfile(pu, tip);
+        for (let i = 0; i < pz.pts.length; i++) {
+          const p = pz.pts[i];
+          { const fh = SM.frameHit(p[0] - tcm, p[1], p[2], die.height, mach.baseH || 30.23); if (fh) { coll = 'a flange hits ' + fh; break; } }
+          if (p[2] < -die.height + 0.35 && p[2] > -die.height - (mach.baseH || 30.23) && Math.abs(p[1]) < (mach.tableHalf || 30) - 0.35 && Math.abs(p[0] - tcm) < (mach.bedHalf || 420.29)) {
+            // the T-slot base the dies sit on: solid, except the slot the die tang fills (empty where no tool stands over it)
+            const inSlot = Math.abs(p[1]) < (mach.slotHalf || 6.92) && p[2] > -die.height - (mach.slotDepth || 13.34);
+            let under = false; if (inSlot) for (let q = 0; q < dIv.length; q++) if (p[0] >= dIv[q][0] && p[0] <= dIv[q][1]) { under = true; break; }
+            if (!under) { coll = 'a formed flange hangs into the T-slot base that holds the dies'; break; }
+          }
+          { const hh = SM.holderHit(p[0] - tcm, p[1], p[2] - tip - pu.height + 119.9, !!mach.handlesDown); if (hh) { coll = 'a flange hits ' + hh; break; } }
+          let inT = false, inD = false; for (let q = 0; q < lay.intervals.length; q++) if (p[0] >= lay.intervals[q][0] && p[0] <= lay.intervals[q][1]) { inT = true; break; }
+          for (let q = 0; q < dIv.length; q++) if (p[0] >= dIv[q][0] && p[0] <= dIv[q][1]) { inD = true; break; }
+          if (inD && inside(dieP, p[1], p[2], 0.35)) { coll = 'a formed flange hits the die'; break; }
+          if (!inT) continue;
+          if (inside(pun, p[1], p[2], 0.35)) { coll = 'a formed flange hits the ' + pu.name; break; }
+        }
+      }
+      if (coll) op.reasons.push(coll);
+      // the part swinging down behind the die (into the back gauge / lower beam area) is a bad setup even when nothing is hit yet
+      if (!coll) { const pzE = SM.brakePose(m, g, formed, samples[samples.length - 1], cm.flip, die, vl); if (pzE.pts.some(p => p[1] > die.width / 2 + 5 && p[2] < -15)) op.soft.push('the part hangs down behind the die toward the back gauge'); }
+      op.depth = deepest; op.tips = tips; res.push(op);
+    }));
+    return res;
+  };
+  /* Full collision check of one chosen option: EVERY vertex of the part plus points along its long mesh edges, posed at each stroke depth,
+   * against this option's die blocks, punch blocks, the ram/holder and the T-slot base.  (The planner's quick test uses a thinned sample.)
+   * Returns a sentence naming what is hit, or null. */
+  const denseCheck = op => { SM._dc = (SM._dc || 0) + 1; const _t0 = Date.now(); try { return denseCheck0(op); } finally { SM._dt = (SM._dt || 0) + Date.now() - _t0; } };
+  const denseCheck0 = op => {
+    const E = SM.edgeList(m), LE = SM.longEdges(m), nV = m.nV, lay = op.layout, iv = lay.intervals, div = lay.dieIntervals || lay.intervals, bh = mach.bedHalf || 420.29, th = (mach.tableHalf || 30) - 0.35, sh = mach.slotHalf || 6.92, sd = mach.slotDepth || 13.34, pu = op.punch;
+    const tcm = (Math.min(...div.map(q => q[0])) + Math.max(...div.map(q => q[1]))) / 2;
+    const inTool = x => { for (let q = 0; q < iv.length; q++) if (x >= iv[q][0] && x <= iv[q][1]) return true; return false; };
+    const inDie = x => { for (let q = 0; q < div.length; q++) if (x >= div[q][0] && x <= div[q][1]) return true; return false; };
+    const blockOf = x => { for (let q = 0; q < iv.length; q++) if (x >= iv[q][0] && x <= iv[q][1]) return q + 1; return 0; };
+    const bb = poly => { let a = 1e9, b = 1e9, c = -1e9, d = -1e9; poly.forEach(q => { a = Math.min(a, q[0]); b = Math.min(b, q[1]); c = Math.max(c, q[0]); d = Math.max(d, q[1]); }); return [[a, b], [c, d]]; };
+    const [dMin, dMax] = bb(dieP), [pMin, pMax] = bb(SM.punchProfile(pu, 0));
+    for (let si = 0; si < samples.length; si++) {
+      const sg = samples[si], pz = SM.brakePose(m, g, formed, sg, op.flip, die, []), P = pz.pose.pos, tip = op.tips[si] != null ? op.tips[si] : pz.innerApexZ, pun = SM.punchProfile(pu, tip);
+      const X = new Float32Array(nV), Y = new Float32Array(nV), Z = new Float32Array(nV), M = pz.inv, sg2 = pz.sgn, zo = pz.zOrigin;
+      for (let v = 0; v < nV; v++) {
+        const px = P[3 * v], py = P[3 * v + 1], pzv = P[3 * v + 2];
+        X[v] = sg2 * (M[8] * px + M[9] * py + M[10] * pzv + M[11]); Y[v] = sg2 * (M[0] * px + M[1] * py + M[2] * pzv + M[3]); Z[v] = M[4] * px + M[5] * py + M[6] * pzv + M[7] + zo;
+      }
+      const th0 = mach.tableHalf || 30, bt0 = mach.baseH || 30.23, zb = -die.height - bt0 + 21.97, BX = [-381, -228.6, -76.2, 76.2, 228.6, 381];
+      const test = (x, y, z) => {
+        { const fh = SM.frameHit(x - tcm, y, z, die.height, bt0); if (fh) return fh; }
+        if (z > 8 && z < tip + pu.height + 0.1 && Math.abs(y) > 60) return null;   // clearly beside the tools, above the die
+        if (Math.abs(z - zb) < 6.6 && y < -(th0 - 0.5) && y > -(th0 + 8.4)) { const dx = x - tcm; for (let q = 0; q < 6; q++) if (Math.abs(dx - BX[q]) < 6.6) return 'a die clamp bolt on the T-slot base'; }
+        if (z < -die.height + 0.35 && z > -die.height - bt0 && Math.abs(y) < th && Math.abs(x - tcm) < bh) {
+          const inSlot = Math.abs(y) < sh && z > -die.height - sd;
+          if (!(inSlot && inDie(x))) return 'the T-slot base that holds the dies';
+        }
+        if (inDie(x) && !(y < dMin[0] - 1 || y > dMax[0] + 1 || z < dMin[1] - 1 || z > dMax[1] + 1) && inside(dieP, y, z, 0.35)) return 'the die' + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : '');
+        { const zt = z - tip - pu.height + 119.9, hh = SM.holderHit(x - tcm, y, zt, !!mach.handlesDown); if (hh) return hh;
+          if (!mach.handlesDown && !op.handleDownWarn && SM.holderHit(x - tcm, y, zt, true)) op.handleDownWarn = true; }
+        if (inTool(x)) {
+          if (z > dMax[1] && z > pMax[1] + tip + 1) return null;
+          if (!(y < pMin[0] - 1 || y > pMax[0] + 1 || z < pMin[1] + tip - 1 || z > pMax[1] + tip + 1) && inside(pun, y, z, 0.35)) return 'the ' + pu.name + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : '');
+        }
+        return null;
+      };
+      if (si === 0) {   // flat sheet lying right under the punch line but beyond the bend (e.g. a panel edge beside a tab): the punch would land on it
+        const cls = op.clusters && op.clusters.length ? op.clusters : [[op.xlo, op.xhi]], inBend = x => cls.some(q => x > q[0] - 0.5 && x < q[1] + 0.5);
+        // only material that really crosses the bend line counts; the rounded corners of a bend relief end on the bend-zone edge (about 1 mm off the line) and are not landed on
+        const under = (x, y, z) => inTool(x) && !inBend(x) && Math.abs(y) < 0.6 && z > -1 && z < m.t + 1;
+        for (let v = 0; v < nV; v++) if (under(X[v], Y[v], Z[v])) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x: X[v], y: Y[v], z: Z[v], beside: true };
+        for (let kk = 0; kk < LE.length; kk++) { const k = LE[kk], a = E[k], c = E[k + 1], dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], len = Math.hypot(dx, dy, dz), n = Math.ceil(len / 1);
+          for (let j = 1; j < n; j++) { const f = j / n, x = X[a] + dx * f, y = Y[a] + dy * f, z = Z[a] + dz * f; if (under(x, y, z)) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x, y, z, beside: true }; } }
+      }
+      for (let v = 0; v < nV; v++) { const r = test(X[v], Y[v], Z[v]); if (r) return { what: r, at: sg, x: X[v], y: Y[v], z: Z[v] }; }
+      for (let kk = 0; kk < LE.length; kk++) {
+        const k = LE[kk], a = E[k], c = E[k + 1], dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], len = Math.hypot(dx, dy, dz); if (len < 3) continue;
+        const n = Math.ceil(len / 2);
+        for (let j = 1; j < n; j++) { const f = j / n, r = test(X[a] + dx * f, Y[a] + dy * f, Z[a] + dz * f); if (r) return { what: r, at: sg, x: X[a] + dx * f, y: Y[a] + dy * f, z: Z[a] + dz * f }; }
+      }
+    }
+    return null;
+  };
+  // Where the 2 in wide fingers can stand for this option without touching the die or punch: tried with the ledge under the sheet
+  // ('low') and with the finger turned over ('high'); a finger may slide along the contact edge to get clear of a tool block.
+  const placeFingers = op => {
+    const t = m.t, fwid = mach.fingerWidth || 50.8, half = fwid / 2, fh = mach.fingerHeight, below = mach.fingerBelow != null ? mach.fingerBelow : 9.525, body = mach.fingerBody || 76.2, foot = mach.fingerFoot || 25.4;
+    const pA = SM.brakePose(m, g, formed, 0, op.flip, die, []), PP = pA.pose.pos, nV = m.nV, X = new Float32Array(nV), Y = new Float32Array(nV), Z = new Float32Array(nV);
+    for (let v = 0; v < nV; v++) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); X[v] = q[0] - op.xc; Y[v] = q[1]; Z[v] = q[2]; }
+    const E = SM.edgeList(m), pun = op.tips.map(tp => SM.punchProfile(op.punch, tp)), blocks = (op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), dblocks = (op.dieBlocks || op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), gm = mach.fingerDieGap != null ? mach.fingerDieGap : 0;   // clear gap the fingers keep from the die (16 mm die: lower edge at X 0.590 + this)
+    const res = {};
+    for (const orient of ['riser', 'toe']) {
+      const toe = orient === 'toe', zlo = toe ? t - below : -0.5, zhi = toe ? t + 0.3 : fh, off = toe ? foot : 0, pts = []; let zo = toe ? t : 0;
+      for (let e = 0; e < E.length; e += 2) {
+        const a = E[e], c = E[e + 1]; if (Math.min(Z[a], Z[c]) > zhi || Math.max(Z[a], Z[c]) < zlo) continue;
+        const dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], n = Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / 1.5));
+        for (let i = 0; i <= n; i++) { const u = i / n; pts.push([X[a] + dx * u, Y[a] + dy * u, Z[a] + dz * u]); }
+      }
+      const fr = SM.fingerRef(pts, mach, zlo, zhi); if (!fr.fingers.length) { res[orient] = null; continue; }
+      const R = fr.R, Rr = R + off, ci = [];
+      // upper edge: the lower finger sticks out a finger-foot (1") in front of it. That nose must stay behind the die, also when the
+      // fingers sit beside a short tool stack; a short flange that would bring it in over the die uses the lower edge instead
+      if (!toe && R - foot < die.width / 2 - 0.5) { res[orient] = null; continue; }
+      // lower edge in front of the back of the die (X < die half width): the machine raises R until the bottom of the lower finger clears the die top
+      // R for the lower edge, as BendCut sets it: lower edge over the die (X < die half width) -> raise until the finger bottom sits on
+      // the die top (R = finger depth, no gap: the fingers pivot); otherwise centre the sheet thickness on the lower finger's face
+      if (toe) zo = R < die.width / 2 ? below : (below + t) / 2; { const xs = pts.filter(q => q[1] > R - 1 && q[2] <= zhi && q[2] > zlo).map(q => q[0]).sort((a, b) => a - b); let st = xs[0], pv = xs[0]; for (let i = 1; i < xs.length; i++) { if (xs[i] - pv > 3) { ci.push([st, pv]); st = xs[i]; } pv = xs[i]; } if (xs.length) ci.push([st, pv]); }
+      const hits = fx => {   // finger solid (riser at Rr, ledge top at zo) against the die and the punch at every stroke sample
+        const overD = dblocks.some(bk => fx + half > bk[0] && fx - half < bk[1]), overP = blocks.some(bk => fx + half > bk[0] && fx - half < bk[1]);
+        if (!overD && !overP) return false;
+        for (let y = Rr - foot; y <= Rr + body; y += 3) for (let z = -below; z <= fh; z += 3) {
+          if (y < Rr && z > 0) continue; const zw = z + zo;
+          if (overD && (gm > 0 ? (pip(dieP, y, zw) || distEdges(dieP, y, zw) < gm) : inside(dieP, y, zw, 0.5))) return true;
+          if (overP) for (let q = 0; q < pun.length; q++) if (inside(pun[q], y, zw, 0.5)) return true;
+        }
+        return false;
+      };
+      const chosen = [];
+      fr.fingers.forEach(f0 => {
+        const iv = ci.find(q => f0 >= q[0] - half && f0 <= q[1] + half) || ci[0] || [f0, f0], ov = Math.min(6, iv[1] - iv[0]), cand = [f0];
+        for (let k = 0; k <= 12; k++) cand.push(iv[0] + ov - half + (iv[1] - iv[0] - 2 * ov + fwid) * k / 12);
+        cand.sort((a, b) => Math.abs(a - f0) - Math.abs(b - f0));
+        const fx = cand.find(c => !hits(c) && chosen.every(o => Math.abs(c - o) >= fwid - 0.01)); if (fx != null) chosen.push(fx);
+      });
+      res[orient] = chosen.length ? { R, front: fr.front, fingers: chosen.sort((a, b) => a - b), z: zo } : null;
+    }
+    return res;
+  };
+  // each punch: first one continuous stack centred, then slid to either end, then separate blocks, before moving on to the next punch
+  let all = [];
+  // which punches may be tried: the one picked, else the heavy duty for 0.125" inside-radius parts, else the 30 deg acute then the goosenecks
+  // allowed in auto; a punch is only usable when its own pieces can make the punch stack
+  const canStack = pu => { const st = stack; if (!st) return true; const parts = st.split ? [].concat(...st.split) : st.parts;
+    if (!SM.poolHas(SM.poolFor(cfg, pu), parts)) return false; const ds = dieStackF || st; return SM.poolHas(SM.poolFor(cfg, die), ds.split ? [].concat(...ds.split) : ds.parts); };
+  let plist = cfg.forcePunch && cfg.punches.some(p => p.id === cfg.forcePunch) ? cfg.punches.filter(p => p.id === cfg.forcePunch)
+    // heavy-radius parts: heavy duty first, then its fallback (88 deg gooseneck), then the goosenecks used when needed (85 deg extreme)
+    : cfg.punches.filter(p => heavyPart ? (p.heavy || p.heavyAlt || (p.throat && p.auto !== false && !p.primary)) : (p.auto !== false && !p.heavy)).sort((a, b) => (a.heavy ? 0 : a.heavyAlt ? 1 : 2) - (b.heavy ? 0 : b.heavyAlt ? 1 : 2));
+  if (!plist.length) plist = cfg.punches.filter(p => p.primary);
+  const plist0 = plist; plist = plist.filter(canStack);
+  if (!plist.length) out.best = { flip: 0, reasons: [plist0.map(p => p.name).join(' / ') + ': you do not have the pieces (punch and die) for this ' + (stack ? stack.parts.join(' + ') + '"' : '') + ' stack'], soft: [], punch: plist0[0], R: 0 };
+  // punches in order of preference; the next one is tried when every layout of this one fails (quick check, full check or back gauge)
+  let chosen = null;
+  const sc = o => (o.punch.penalty || 0) + (o.layoutPen || 0) + (o.foldedContact ? 3 : 0) + (o.punch.reliefBack ? 0.01 : 0);
+  // last resort: every other punch in the library (even ones normally used only when picked), so a part that can be made is never
+  // reported as blocked just because it needs an unusual punch; such a choice is flagged on the step card and costs more in the plan
+  const restP = cfg.forcePunch ? [] : cfg.punches.filter(p => !plist0.includes(p) && canStack(p)).sort((a, b) => (a.penalty || 0) - (b.penalty || 0)).map(p => Object.assign({}, p, { fallback: true, penalty: (p.penalty || 0) + 10 }));
+  plist = plist.concat(restP);
+  for (let k = 0; k < plist.length && !chosen; k++) {
+    const pu = plist[k]; let mine = [];
+    // a gooseneck can be mounted either way round: unless Setup fixes it, try both and keep the one that registers an unbent edge
+    const variants = pu.throat && cfg.gooseRelief !== 'front' && cfg.gooseRelief !== 'back' ? [Object.assign({}, pu, { reliefBack: false }), Object.assign({}, pu, { reliefBack: true })] : [pu];
+    for (const pv of variants) { let mv = [];
+      for (const kinds of [l => l.kind === 'single' && (l.pref || (!l.shift && !l.demote)), l => l.kind === 'single' && !l.pref && (l.shift || l.demote), l => l.kind === 'split']) { if (mv.some(o => !o.reasons.length)) break; mv = mv.concat(runPunch(pv, kinds)); }
+      mine = mine.concat(mv); }
+    if (tons > mach.tonLimit) mine.forEach(o => o.reasons.push('needs ' + tons.toFixed(1) + ' tons, limit ' + mach.tonLimit));
+    all = all.concat(mine);
+    const good = mine.filter(o => !o.reasons.length);
+    good.sort((a, b) => (sc(a) - sc(b)) || (a.soft.length - b.soft.length) || (a.R - b.R));
+    for (const o of good) {
+      const dc = denseCheck(o);
+      if (dc) { o.reasons.push('a part of the sheet hits ' + dc.what + ' (' + Math.round(dc.at * 100) + '% through the stroke)'); o.hitInfo = dc; continue; }
+      const fit = placeFingers(o); o.fingerOK = fit;
+      const d = fit.riser || fit.toe;
+      if (d) { chosen = o; o.R = d.R; o.backLeg = d.R; o.fingers = d.fingers; o.fingerZ = d.z || 0; o.fingerPos = fit.riser ? undefined : 'toe'; if (d.front != null) o.frontLeg = Math.max(o.frontLeg, d.front); break; }
+      o.reasons.push('the back gauge fingers cannot clear the die or punch (back leg ' + (o.R / 25.4).toFixed(2) + '")');
+    }
+  }
+  out.options = all;
+  if (chosen) { out.best = chosen; out.ok = true; }
+  else {
+    out.best = all.slice().sort((a, b) => a.reasons.length - b.reasons.length)[0] || out.best;
+    // still show a real back gauge setup for the blocked bend (the edge that fits: upper, or lower when the flange is short),
+    // so the picture never shows the lower finger parked inside the die
+    const o = out.best; if (o && !o.fingerOK) { try { const fit = placeFingers(o); o.fingerOK = fit; const d = fit.riser || fit.toe; if (d) { o.R = d.R; o.backLeg = d.R; o.fingers = d.fingers; o.fingerZ = d.z || 0; o.fingerPos = fit.riser ? undefined : 'toe'; } } catch (e) { /* keep the raw numbers */ } }
+  }
+  if (out.best && out.best.split && splitSet) out.stack = { length: splitSet.lens.reduce((a, b) => a + b, 0), parts: splitSet.parts, split: splitSet.blocks };
+  return out;
+};
+
+
+/* Back gauge interference check for one bend, with the Ratha finger used in one of its two stops:
+ *   'riser' (top position)      = the sheet edge touches the upper step (riser); the 1 in lower step lies UNDER the sheet, toward the die.
+ *   'toe'   (bottom / extended) = the sheet edge touches the toe of the lower step; the lower step runs back under/beside the sheet
+ *                                 and the riser stands 1 in behind the contact (so a short leg never meets the die with the finger body).
+ * R is always the distance from the die centre to the point the sheet touches.  The part is posed at 21 points of the stroke, mesh edges
+ * are sampled and tested against the finger solid.  Returns {orient, R0, fingers, hit, hitAt[21], pFirst, pStart, R1, delta, depth, exceeds, angleStart}. */
+SM.gaugeCheck = function (m, cfg, g, formed, b, die, orient, sol) {
+  const mach = cfg.machine, N = 21, toe = orient === 'toe', t = m.t;
+  const half = (mach.fingerWidth || 50.8) / 2, fh = mach.fingerHeight, below = mach.fingerBelow != null ? mach.fingerBelow : 9.525, body = mach.fingerBody || 76.2, foot = mach.fingerFoot || 25.4;
+  const sw = (mach.slotW || 31.78) / 2, sd = mach.slotD || 29.2, rr = (fh + below) / 2, cz = (fh - below) / 2;
+  const off = toe ? foot : 0, zo = toe ? (sol && sol.z != null ? sol.z : t) : 0;     // riser position = contact R + off; the whole finger is lifted by zo in toe mode
+  const margin = mach.gaugeMargin != null ? mach.gaugeMargin : 6.35;   // safety clearance past the farthest point the flange reaches
+  const E = SM.edgeList(m), nV = m.nV, bx = new Float32Array(nV), by = new Float32Array(nV), bz = new Float32Array(nV);
+  const poses = [];
+  for (let k = 0; k < N; k++) {
+    const bp = SM.brakePose(m, g, formed, k / (N - 1), b.flip, die, []), P = bp.pose.pos;
+    const bxk = new Float32Array(nV), byk = new Float32Array(nV), bzk = new Float32Array(nV);
+    for (let v = 0; v < nV; v++) { const q = bp.toBrake([P[3 * v], P[3 * v + 1], P[3 * v + 2]]); bxk[v] = q[0] - b.xc; byk[v] = q[1]; bzk[v] = q[2] - zo; }
+    poses.push([bxk, byk, bzk]);
+  }
+  const R0 = sol.R, fingers = sol.fingers;
+  if (!fingers.length) return null;
+  const out = { orient: toe ? 'toe' : 'riser', R0, fingers, hit: false };
+  // Ratha finger in its own frame (riser face at y = Rr, ledge top at z = 0): 3 in body behind the riser with a fork and 5/16 pin at the back
+  const need = (x, y, z, Rr, fx) => {
+    const dx = x - fx; if (Math.abs(dx) >= half) return null;
+    if (y > Rr + 0.5 && y < Rr + body && z > -below && z < fh) {
+      if (y > Rr + body - sd && Math.abs(dx) < sw) return null;                  // inside the fork slot
+      const yc = Rr + body - rr; if (y > yc && (y - yc) * (y - yc) + (z - cz) * (z - cz) >= rr * rr) return null;   // rounded end
+      return { r: y + margin, d: y - Rr };
+    }
+    if (y > Math.max(Rr - foot + 0.5, die.v / 2 + 1) && y <= Rr + 0.5 && z > -below && z < -0.3) return { r: y + foot + margin, d: Rr - y };   // part beside / over the ledge (the die opening is ignored)
+    return null;
+  };
+  const probe = Rg => {
+    const Rr = Rg + off; let mx = -1e18, hit = false, dep = 0;
+    for (let e = 0; e < E.length; e += 2) {
+      const a = E[e], c = E[e + 1];
+      if (Math.max(by[a], by[c]) <= Rr - foot || Math.min(bz[a], bz[c]) >= fh || Math.max(bz[a], bz[c]) <= -below) continue;
+      const ax = bx[a], ay = by[a], az = bz[a], dx = bx[c] - ax, dy = by[c] - ay, dz = bz[c] - az, len = Math.hypot(dx, dy, dz), n = Math.max(1, Math.ceil(len / 1.5));
+      for (let i = 0; i <= n; i++) {
+        const u = i / n, x = ax + dx * u, y = ay + dy * u, z = az + dz * u;
+        for (let f = 0; f < fingers.length; f++) { const r = need(x, y, z, Rr, fingers[f]); if (r) { hit = true; if (r.r - off > mx) mx = r.r - off; if (r.d > dep) dep = r.d; } }
+      }
+    }
+    return { hit, max: mx, depth: dep };
+  };
+  const load = k => { bx.set(poses[k][0]); by.set(poses[k][1]); bz.set(poses[k][2]); };
+  const hitAt = []; let first = -1, depth = 0;
+  for (let k = 0; k < N; k++) { load(k); const r = probe(R0); hitAt.push(r.hit); if (r.hit) { if (first < 0) first = k; depth = Math.max(depth, r.depth); } }
+  out.hitAt = hitAt; if (first < 0) return out;
+  let R1 = R0;   // smallest R that clears every pose from the start of the interference onward (margin included)
+  for (let it = 0; it < 10; it++) {
+    let mx = -1e18; for (let k = Math.max(0, first - 1); k < N; k++) { load(k); const r = probe(R1); if (r.hit && r.max > mx) mx = r.max; }
+    if (mx < -1e17) break; R1 = mx;
+  }
+  R1 = Math.ceil(R1 / 0.254) * 0.254;   // round up to 0.01 in
+  return Object.assign(out, { hit: true, pFirst: first / (N - 1), pStart: Math.max(0, (first - 1) / (N - 1)), R1, delta: R1 - R0, depth, exceeds: R1 > mach.rMax, angleStart: Math.max(0, (first - 1) / (N - 1)) * g.theta * R2D });
+};
+/* Try the finger both ways up and keep the better one.  Returns the step's eval (with the chosen position written into best) and its gauge result. */
+SM.gaugeSelect = function (m, cfg, step) {
+  const e = step.eval, b = e.best, g = m.groups[step.group];
+  if (!e.ok) return { eval: e, gauge: null };
+  const fo = b.fingerOK || { riser: { R: b.R, fingers: b.fingers } };
+  const cost = r => !r ? 1e9 : r.hit ? r.delta + (r.pFirst <= 0 ? 60 : 0) + (r.exceeds ? 200 : 0) : 0;
+  const A = fo.riser ? SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'riser', fo.riser) : null;
+  let pick = A, alt = null;
+  if (!A || A.hit) {
+    const B = fo.toe ? SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe) : null;
+    // shop rule: a flange long enough to reach the upper edge registers there; the lower (extended) edge is for short flanges
+    if (!A) pick = B; else { alt = B; if (A.hit && A.exceeds && B && !(B.hit && B.exceeds)) { pick = B; alt = A; } }   // unless the upper edge would need more retract than the gauge has
+  }
+  if (!pick) return { eval: e, gauge: null };
+  const sol = pick.orient === 'toe' ? fo.toe : fo.riser;
+  const ev = Object.assign({}, e, { best: Object.assign({}, b, { R: sol.R, backLeg: sol.R, fingers: sol.fingers, fingerZ: sol.z || 0, fingerPos: pick.orient === 'toe' ? 'toe' : undefined }) });
+  const gauge = pick.hit ? Object.assign({}, pick, { alt: alt && alt.hit ? { orient: alt.orient, delta: alt.delta, pFirst: alt.pFirst } : (alt ? { orient: alt.orient, delta: 0, clear: true } : null) }) : null;
+  return { eval: ev, gauge };
+};
+
+const popc = x => { let c = 0; while (x) { c += x & 1; x >>= 1; } return c; };
+/* Find the best forming order: DP over subsets (\u2264 14 bend groups). cost = turnovers + rotations + penalties */
+/* The tooling in the brake for one bend: punch, die and the segments in the stack (or the split blocks) */
+SM.setupKey = function (e) {
+  if (!e || !e.best) return '';
+  const b = e.best, st = e.stack;
+  const ps = st ? (st.split ? 'split:' + JSON.stringify(st.split) : st.parts.join('+')) : '', ds = e.dieStack ? e.dieStack.parts.join('+') : ps;
+  return (b.punch ? b.punch.id + (b.punch.throat && b.punch.reliefBack ? '~back' : '') : '') + ':' + ps + '||' + (e.die ? e.die.id : '') + ':' + ds;
+};
+SM.TOOL_CHANGE_COST = 6;   // a tool change costs more than turning the part over (3) or rotating it (1)
+SM.planSequence0 = function (m, cfg, onProgress, fixed) {
+  const n = m.groups.length, memo = new Map(), evalMemo = new Map();
+  const formedOf = S => { const f = new Set(); m.groups.forEach(g => { if (S & (1 << g.id)) f.add(g.id); }); return f; };
+  const ev = (S, gi) => { const k = S + ':' + gi; if (!evalMemo.has(k)) evalMemo.set(k, SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S))); return evalMemo.get(k); };
+  // every stack some bend needs on its own; a shorter bend can reuse a longer stack by sliding the part to one end of it
+  // candidate stacks: what each bend would use on its own, plus the next-best choices (so e.g. one 4.5 in stack can serve every bend)
+  const stacks = []; { const seen = new Set(), add = st => { if (st && !st.split && !seen.has(st.parts.join('+'))) { seen.add(st.parts.join('+')); stacks.push({ length: st.length, parts: st.parts, gap: st.gap || 0 }); } };
+    for (let gi = 0; gi < n; gi++) { const e = ev(0, gi); add(e.stack); if (e.span) { const l = SM.toolStacks(cfg, e.span, e.pool); if (l.length) { add(l[0]); add(l.slice().sort((a, b) => a.length - b.length || a.count - b.count)[0]); } } } stacks.sort((a, b) => a.length - b.length); }
+  const fMemo = new Map(), eMemo = new Map(), keyStacks = new Map();
+  const skey = st => st.parts.join('+');
+  // one bend with a given stack already in the brake: shared punch+die, or only the die (punch matched to the bend), or only the punch
+  const reuse = (S, gi, st) => {
+    const k = S + ':' + gi + ':' + skey(st); if (eMemo.has(k)) return eMemo.get(k);
+    const e0 = ev(S, gi), out = [];
+    if (e0.span && st.length + SM.shortMax(cfg) + 0.01 >= e0.span && !(e0.stack && !e0.stack.split && skey(e0.stack) === skey(st))) {
+      const e = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { stack: st }); if (e.ok) out.push(e); else {
+        // the shared stack does not work: keep that (wider) die, or that wider punch, in the brake and change only the other one
+        const base = e0.ok && e0.stack && !e0.stack.split ? e0.stack : null;
+        if (base && st.length > base.length) {
+          const e2 = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { dieStack: st, base }); if (e2.ok && e2.dieStack) out.push(e2);
+          const e3 = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { punchStack: st, base }); if (e3.ok && e3.punchWide) out.push(e3);
+        }
+        e0.reuseFail = e0.reuseFail || {}; const rs = [].concat(...(e.options || []).map(o => o.reasons || [])); e0.reuseFail[skey(st)] = rs.find(r => /beside this bend/.test(r)) || (e.best && e.best.reasons && e.best.reasons[0]) || 'collision';
+      }
+    }
+    out.forEach(e => { e.key = SM.setupKey(e); keyStacks.set(e.key, [e.stack, e.dieStack || e.stack]); });
+    eMemo.set(k, out); return out;
+  };
+  // choices for the next bend: its own best stack, or reuse what is in the brake now (the first bend may start with any candidate stack)
+  const options = (S, gi, key) => {
+    const k = S + ':' + gi + '|' + key; if (fMemo.has(k)) return fMemo.get(k);
+    const e0 = ev(S, gi); e0.key = SM.setupKey(e0); keyStacks.set(e0.key, [e0.stack, e0.dieStack || e0.stack]);
+    const list = [e0], cand = key == null || key.includes('split:') ? stacks : (keyStacks.get(key) || []).filter(st => st && !st.split);
+    const seen = new Set(); cand.forEach(st => { if (seen.has(skey(st))) return; seen.add(skey(st)); reuse(S, gi, st).forEach(e => list.push(e)); });
+    fMemo.set(k, list); return list;
+  };
+  const penOf = (e, S, gi) => 0.05 * popc(S) * m.groups[gi].theta / (Math.PI / 2) + (e.ok ? (e.best.soft.length ? 4 : 0) + (e.best.angledContact ? 8 : 0) + (e.best.foldedContact ? 0.75 : 0) + (e.best.punch.penalty || 0) + (e.best.layoutPen || 0) : 1000 + e.best.reasons.length * 100);
+  const trans = (a, b) => { // a,b group ids; cost of going from bend a to bend b
+    if (a < 0) return 0; const A = m.groups[a], B = m.groups[b];
+    let c = 0; if (A.dir !== B.dir) c += 3;                       // turn the part over
+    const par = Math.abs(dot(A.axis, B.axis)); if (par < 0.999) c += 1;  // rotate the part to a new bend line
+    return c;
+  };
+  // every tool piece put in the brake costs setup time; a change costs more on top. So: few changes, and few pieces per setup.
+  const pieces = half => { const t = half.slice(half.indexOf(':') + 1); if (!t) return 1; if (t.startsWith('split:')) { try { return [].concat(...JSON.parse(t.slice(6))).length; } catch (e) { return 2; } } return t.split('+').length; };
+  const toolC = (k0, k1) => { const b = k1.split('||'); if (k0 == null) return SM.TOOL_PIECE_COST * (pieces(b[0]) + pieces(b[1])); if (k0 === k1) return 0; const a = k0.split('||');
+    return (a[0] !== b[0] ? SM.TOOL_CHANGE_COST + SM.TOOL_PIECE_COST * pieces(b[0]) : 0) + (a[1] !== b[1] ? SM.TOOL_CHANGE_COST + SM.TOOL_PIECE_COST * pieces(b[1]) : 0); };
+  const full = (1 << n) - 1;
+  const finish = (order, evs, cost, approximate) => {
+    const steps = []; let S = 0;
+    order.forEach((gi, i) => { steps.push({ group: gi, formedBefore: new Set(order.slice(0, i)), eval: evs[i] }); S |= 1 << gi; });
+    steps.forEach(q => { const r = SM.gaugeSelect(m, cfg, q); q.eval = r.eval; q.gauge = r.gauge; });
+    let changes = 0; steps.forEach((q, i) => { q.setup = SM.setupKey(q.eval); q.toolChange = i > 0 && q.setup !== steps[i - 1].setup;
+      if (q.toolChange) { changes++; const a = steps[i - 1].setup.split('||'), b = q.setup.split('||'); q.changePunch = a[0] !== b[0]; q.changeDie = a[1] !== b[1]; } });
+    steps.forEach((q, i) => { if (!q.toolChange) return; const pst = steps[i - 1].eval.stack, e0 = [ev([...q.formedBefore].reduce((a, g) => a | (1 << g), 0), q.group)];
+      const why = pst && !pst.split && e0 && e0[0].reuseFail && e0[0].reuseFail[pst.parts.join('+')]; if (why) q.changeWhy = { stack: pst.parts, reason: why }; });
+    const r = { order, steps, cost, feasible: steps.every(q => q.eval.ok), toolChanges: changes }; if (approximate) r.approximate = true; return r;
+  };
+  // an operator's own order (a permutation of the bend groups): plan tools and gauge for that order only
+  const fx = Array.isArray(fixed) && fixed.length === n && new Set(fixed).size === n && fixed.every(x => Number.isInteger(x) && x >= 0 && x < n) ? fixed : null;
+  const allowed = (S, gi) => !fx || fx[popc(S)] === gi;
+  if (n > 7) { // beam search for big parts (exact DP is exponential)
+    let beam = [{ S: 0, last: -1, key: null, cost: 0, order: [], evs: [] }];
+    for (let step = 0; step < n; step++) {
+      const nxt = new Map();
+      for (const b of beam) for (let gi = 0; gi < n; gi++) {
+        if (b.S & (1 << gi) || !allowed(b.S, gi)) continue;
+        options(b.S, gi, b.key).forEach(e => {
+          const c = b.cost + trans(b.last, gi) + toolC(b.key, e.key) + penOf(e, b.S, gi) + 0.001 * gi, S2 = b.S | (1 << gi), k = S2 * 64 + gi + '|' + e.key;
+          if (!nxt.has(k) || nxt.get(k).cost > c) nxt.set(k, { S: S2, last: gi, key: e.key, cost: c, order: b.order.concat(gi), evs: b.evs.concat([e]) });
+        });
+      }
+      beam = [...nxt.values()].sort((a, b) => a.cost - b.cost).slice(0, 8);
+      if (onProgress) onProgress((step + 1) / n);
+    }
+    const win = beam[0];
+    return finish(win.order, win.evs, win.cost, true);
+  }
+  const solve = (S, last, key) => {
+    const mk = S * 64 + (last + 1) + '|' + key; if (memo.has(mk)) return memo.get(mk);
+    if (S === full) { const r = { cost: 0, next: null }; memo.set(mk, r); return r; }
+    let bestR = { cost: 1e17, next: null, e: null };
+    for (let gi = 0; gi < n; gi++) {
+      if (S & (1 << gi) || !allowed(S, gi)) continue;
+      for (const e of options(S, gi, key)) {
+        const sub = solve(S | (1 << gi), gi, e.key);
+        const c = trans(last, gi) + toolC(key, e.key) + penOf(e, S, gi) + sub.cost + 0.001 * gi;
+        if (c < bestR.cost - 1e-9) bestR = { cost: c, next: gi, e };
+      }
+    }
+    memo.set(mk, bestR); return bestR;
+  };
+  const order = [], evs = []; let S = 0, last = -1, key = null;
+  const r0 = solve(0, -1, null);
+  while (S !== full) { const r = solve(S, last, key); order.push(r.next); evs.push(r.e); S |= 1 << r.next; last = r.next; key = r.e.key; }
+  return finish(order, evs, r0.cost, false);
+};
+
+
+/* Plan, then for heavy-radius parts (FIRST field elements) where a gooseneck had to be used for some bend: try that gooseneck for
+ * every bend. The shop prefers one punch for the whole part (a slightly different radius) over a punch change at the machine. */
+SM.planSequence = function (m, cfg, onProgress, fixed) {
+  let r = SM.planSequence0(m, cfg, onProgress, fixed);
+  if (cfg.forcePunch || !r.feasible || !r.steps) return r;
+  const used = [...new Set(r.steps.map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
+  const heavy = (m.groups || []).some(g => (g.r || 0) >= 2.5) || SM.isFieldRadius(m);
+  if (!heavy || used.length < 2) return r;
+  const goose = used.filter(id => { const p = cfg.punches.find(q => q.id === id); return p && p.throat; });
+  for (const id of goose) {
+    const r2 = SM.planSequence0(m, Object.assign({}, cfg, { forcePunch: id }), null, fixed);
+    if (r2.feasible && (r2.toolChanges || 0) < (r.toolChanges || 0)) { r2.unifiedPunch = id; r = r2; }
+  }
+  return r;
+};
+
+SM.R2D = R2D; SM.D2R = D2R;
+if (typeof module !== 'undefined' && module.exports) module.exports = SM; else root.SM = SM;
+})(typeof self !== 'undefined' ? self : this);
