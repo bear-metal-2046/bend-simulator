@@ -64,3 +64,16 @@ DXF AND FLAT STEP (Drawing tab)
 Download DXF: the flat pattern only, full size, inches, seen from the A side. Layers: CUT (outline and holes; round holes
 are circles), BEND_UP (blue) and BEND_DOWN (red) centre lines - hide or delete the bend layers if your cutter would cut them.
 Download flat STEP: the unfolded part as a 3D solid in millimetres, A side on top (+Z), round holes as true cylinders.
+
+DESIGN RULES (what the team has decided; keep these when changing the code)
+Material: 5052 aluminium, K 0.43. 0.040" and 0.0625" sheet: 0.039" inside radius. 0.125" sheet: 0.080" inside radius.
+FIRST field parts (files named GE-xxxxx, 0.125" sheet): 0.125" inside radius, 35 deg heavy duty punch by default; if any bend
+needs a gooseneck, the same gooseneck is used for every bend. Never suggest design changes for field parts.
+Back gauge: fingers stay clear (about 0.050") of a flange that will swing up; register on a wide straight edge with two
+fingers rather than a narrow tab; on rounded tabs, centre the fingers on the tabs. If a long part would hit the punch clamp
+handles, the operator swaps to 1/4-20 button head cap screws for that bend.
+Drawing: each bend line is dimensioned from the edge the back gauge touches (to the tip of a rounded tab). Bend locations
+3 decimals, bend widths 2 decimals, with equal features always rounding the same. Flanges bent in one stroke get a
+TOTAL BEND WIDTH box. Only views an operator can measure with calipers.
+Screen: show only critical info. The simulator still computes force, punch depth, blank size and so on; they are just
+not shown.
