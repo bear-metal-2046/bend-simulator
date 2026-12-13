@@ -214,33 +214,33 @@ td:first-child, th:first-child { padding-left: 0; }
 .top select.btn { max-width: 190px; }
 @media (max-width: 1600px), (max-height: 900px) { .top { padding: 3px 10px; } .logo img { height: 30px; } .brand { font-size: 16px; } .top .btn { padding: 4px 9px; font-size: 13px; } }
 @media (max-width: 640px) { .top { flex-wrap: wrap; } .top .btn { font-size: 12.5px; } }
+.brand { flex: none; }
+.ptag { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-left: 12px; border-left: 2px solid #3a3a36; }
+.ptag b { font: 600 11px/1 var(--f-display); letter-spacing: .12em; text-transform: uppercase; color: #9d9d94; flex: none; }
+.ptag span { font: 600 21px/1.1 var(--f-display); letter-spacing: .03em; color: var(--brand-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+@media (max-width: 1600px), (max-height: 900px) { .ptag span { font-size: 19px; } }
+.top select.btn { flex: none; width: auto; max-width: none; }
+#sampleSel { width: 7.6em; } #recentSel { width: 9.4em; }
+@supports (field-sizing: content) { #sampleSel, #recentSel { field-sizing: content; width: auto; } }
 </style>
 
 <div class="app">
   <header class="top">
     <div class="brandwrap">
       <div class="logo"><img src="logo.png" alt="Bear Metal 2046 bear head logo" width="56" height="60"></div>
-      <div class="brand">FRC 2046 - Bend Simulator</div>
+      <div class="brand">2046 - Bend Simulator</div>
+      <div class="ptag" id="ptag" hidden><span id="ptagName"></span></div>
     </div>
     <label class="file btn primary" for="fileIn" style="cursor:pointer">Open STEP file</label>
     <input id="fileIn" type="file" accept=".step,.stp,.STEP,.STP" hidden>
-    <select id="sampleSel" class="btn" aria-label="Sample parts"><option value="">Sample parts&hellip;</option></select>
-    <select id="recentSel" class="btn" aria-label="Recent files" hidden><option value="">Recent files&hellip;</option></select>
+    <select id="sampleSel" class="btn" aria-label="Sample parts"><option value="">Sample parts</option></select>
+    <select id="recentSel" class="btn" aria-label="Recent files" hidden><option value="">Recent files</option></select>
   </header>
 
   <div class="main">
     <section class="stage" aria-label="3D view">
       <div class="vp" id="vp">
         <div class="hud">
-          <div class="seg" role="group" aria-label="View">
-            <button id="vPart" aria-pressed="false">Part</button><button id="vBrake" aria-pressed="true">Brake</button>
-          </div>
-          <div class="seg" role="group" aria-label="Direction">
-            <button id="mFold" aria-pressed="true">Form</button><button id="mUnfold" aria-pressed="false">Unfold</button>
-          </div>
-          <div class="seg" role="group" aria-label="Camera" id="camSeg" hidden>
-            <button id="cSide" aria-pressed="false">Side</button><button id="c3d" aria-pressed="true">3D</button>
-          </div>
           <div class="seg" role="group" aria-label="Look"><button id="realBtn" aria-pressed="false" title="Metal finish, reflections and shadows (turn off on slow computers)">Realistic</button></div>
           <div class="seg" role="group" aria-label="A side"><button id="aFlip" aria-pressed="false" title="Swap which face of the part is the A side">Flip A side</button></div>
           <div class="seg" role="group" aria-label="Back gauge" id="gSeg" hidden>

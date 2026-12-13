@@ -14,6 +14,8 @@ const inch = (mm, d = 3) => (mm / IN).toFixed(d) + '"';
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const ease = x => x * x * (3 - 2 * x);
 
+// the machine as set up for one bend (the punch clamp handles may be off for it)
+const cfgFor = ev => ev && ev.handlesOff ? Object.assign({}, S.cfg, { machine: Object.assign({}, S.cfg.machine, { handlesOff: true }) }) : S.cfg;
 /* ---------------- config (saved per browser) ---------------- */
 function mergeCfg(base, saved) {
   if (!saved) return base;
@@ -157,7 +159,7 @@ const Recent = (() => {
   const del = name => new Promise(res => { if (!db) return res(); try { const tx = db.transaction('files', 'readwrite'); tx.objectStore('files').delete(name); tx.oncomplete = () => res(); tx.onerror = () => res(); } catch (e) { res(); } });
   const render = () => {
     const s = $('recentSel'); if (!s) return; s.hidden = !list.length;
-    s.innerHTML = '<option value="">Recent files (' + list.length + ')\u2026</option>' + list.map((r, i) => `<option value="${i}">${r.name.replace(/[<&>"]/g, '')}</option>`).join('');
+    s.innerHTML = '<option value="">Recent files (' + list.length + ')</option>' + list.map((r, i) => `<option value="${i}">${r.name.replace(/[<&>"]/g, '')}</option>`).join('');
   };
   return {
     async init() { db = await open(); const rows = await all(); if (rows) list = rows.sort((x, y) => y.t - x.t).slice(0, MAX); render(); },
@@ -184,6 +186,7 @@ function loadMesh(mesh, name) {
   const model = SM.analyze(mesh, S.cfg);
   if (!model.ok) { showError(model.error); return false; }
   S.name = name; S.model = model; S.mesh0 = mesh;
+  { const nm = String(name || '').replace(/\.(stp|step)$/i, ''); $('ptagName').textContent = nm; $('ptag').title = String(name || ''); $('ptag').hidden = !nm; }
   // FIRST field elements (GE-xxxxx files): 0.125" sheet with a 0.125" radius, made with the heavy duty punch and the 88 deg gooseneck
   model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(name || '').trim());
   buildGeometry(); recompute(true);
@@ -346,7 +349,7 @@ function applyBrake() {
     S.hitV = new Uint8Array(nV); const names = new Set(), act = st.gid;
     for (let v = 0; v < nV; v++) {
       if (m.zT[v] === 1 && m.edgeOfPiece.has(m.zI[v]) && m.edgeOfPiece.get(m.zI[v]).group === act) continue;   // the bend itself touches the tools
-      const h = SM.obstacleHit(S.cfg, st.ev, b, bp.innerApexZ, S.pos[3 * v] + b.xc, S.pos[3 * v + 1], S.pos[3 * v + 2]); if (h) { S.hitV[v] = 1; names.add(h); }
+      const h = SM.obstacleHit(cfgFor(st.ev), st.ev, b, bp.innerApexZ, S.pos[3 * v] + b.xc, S.pos[3 * v + 1], S.pos[3 * v + 2]); if (h) { S.hitV[v] = 1; names.add(h); }
     }
     const fix = S.model && S.model.fieldPart ? 'No tooling on hand clears it (see the steps list).' : S.plannedFix ? 'It needs a tool length you do not have yet, or a design change (see the steps list).' : 'Design change needed (see the steps list).';
     if (ca) { ca.textContent = names.size ? '\u2716 Collision: the part hits ' + [...names].join(', ') + '. ' + fix : '\u2716 This bend has no clean setup. ' + fix; ca.hidden = false; }
@@ -441,7 +444,7 @@ const mkSteel = (hex, op) => { const m = new THREE.MeshStandardMaterial({ color:
 let toolsKey = '', gaugeGroup = null;
 function buildTools() {
   const st = S.steps[S.stepIdx], b = st.b, die = st.ev.die, L = st.ev.stack ? st.ev.stack.length : 50;
-  const key = [S.stepIdx, !!S.cfg.machine.handlesDown, JSON.stringify([st.ev.stack, st.ev.dieStack]), b.fingerPos || 'low', (b.fingerZ || 0).toFixed(2), (b.toolOff || 0).toFixed(1), JSON.stringify(b.toolBlocks || ''), JSON.stringify(b.dieBlocks || ''), S.cfg.dies.map(d => d.width + ':' + d.height + ':' + d.v + ':' + d.angle).join(), b.punch.id + (b.punch.reliefBack ? '~back' : ''), b.R.toFixed(2), L.toFixed(1), JSON.stringify([S.cfg.machine.fingerWidth, S.cfg.machine.fingerHeight, S.cfg.machine.fingerBody, S.cfg.machine.fingerFoot, S.cfg.machine.fingerBelow, S.cfg.machine.slotW, S.cfg.machine.slotD]), S.cfg.punches.map(p => p.height + ':' + p.throat + ':' + p.tipRadius).join()].join('|');
+  const key = [S.stepIdx, !!S.cfg.machine.handlesDown, !!st.ev.handlesOff, JSON.stringify([st.ev.stack, st.ev.dieStack]), b.fingerPos || 'low', (b.fingerZ || 0).toFixed(2), (b.toolOff || 0).toFixed(1), JSON.stringify(b.toolBlocks || ''), JSON.stringify(b.dieBlocks || ''), S.cfg.dies.map(d => d.width + ':' + d.height + ':' + d.v + ':' + d.angle).join(), b.punch.id + (b.punch.reliefBack ? '~back' : ''), b.R.toFixed(2), L.toFixed(1), JSON.stringify([S.cfg.machine.fingerWidth, S.cfg.machine.fingerHeight, S.cfg.machine.fingerBody, S.cfg.machine.fingerFoot, S.cfg.machine.fingerBelow, S.cfg.machine.slotW, S.cfg.machine.slotD]), S.cfg.punches.map(p => p.height + ':' + p.throat + ':' + p.tipRadius).join()].join('|');
   if (key === toolsKey && toolsGroup.children.length) return;
   toolsKey = key;
   while (toolsGroup.children.length) { const o = toolsGroup.children.pop(); o.geometry && o.geometry.dispose(); }
@@ -484,7 +487,9 @@ function buildTools() {
       const holder = new THREE.Group(), inner = new THREE.Group(); holder.add(inner); inner.position.z = (b.punch.height || 119.9) - 119.9;
       inner.add(mk(PH.mount, 0x55606a, true)); PH.plates.forEach(p => inner.add(mk(p, 0x7a858f, true)));
       const down = !!S.cfg.machine.handlesDown, axisZ = 145.0;
-      PH.handleX.forEach(hx => { const piv = new THREE.Group(); piv.position.set(hx, 0, axisZ); if (down) piv.rotation.y = Math.PI;
+      if (st.ev.handlesOff) PH.handleX.forEach(hx => {   // button head cap screws in place of the handles for this bend
+        const hd = new THREE.Mesh(new THREE.CylinderGeometry(5.55, 5.55, 3.4, 20), mkSteel(0x2a2e33, 1)); hd.position.set(hx, -14.6 - 1.7, axisZ); inner.add(hd); });
+      else PH.handleX.forEach(hx => { const piv = new THREE.Group(); piv.position.set(hx, 0, axisZ); if (down) piv.rotation.y = Math.PI;
         PH.handle.forEach((p, k) => { const mm = mk(p, k === 1 ? 0x22272c : 0xa9b3bb, false); mm.position.set(0, 0, -axisZ); piv.add(mm); }); inner.add(piv); });
       holder.position.x = tc; toolsGroup.add(holder); S.punchMeshes.push(holder);
     }
@@ -535,12 +540,11 @@ function fitBrake(kind) {
 function setView(v, force) {
   if (!force && S.view === v) return;
   S.view = v; S.playing = false; toolsKey = '';
-  $('vPart').setAttribute('aria-pressed', v === 'part'); $('vBrake').setAttribute('aria-pressed', v === 'brake');
-  $('camSeg').hidden = v !== 'brake'; $('legend').style.display = '';
-  if (v === 'part') { if (S.size) fitPart(); } else { setHead(0); $('cSide').setAttribute('aria-pressed', S.cam === 'side'); $('c3d').setAttribute('aria-pressed', S.cam === '3d'); if (S.steps.length) fitBrake(S.cam); }
+  $('legend').style.display = '';
+  if (v === 'part') { if (S.size) fitPart(); } else { setHead(0); if (S.steps.length) fitBrake(S.cam); }
   applyAll(); updateBar();
 }
-function setCam(k) { S.cam = k; $('cSide').setAttribute('aria-pressed', k === 'side'); $('c3d').setAttribute('aria-pressed', k === '3d'); fitBrake(k); S.dirty = true; }
+function setCam(k) { S.cam = k; fitBrake(k); S.dirty = true; }
 
 /* ---------------- HUD / bar ---------------- */
 function rd(label, val, hot) { return `<div class="rd${hot ? ' hot' : ''}"><b>${label}</b><span>${val}</span></div>`; }
@@ -598,13 +602,13 @@ function tick(t) {
 /* ---------------- steps panel ---------------- */
 function stepHTML(st, label) {
   const b = st.b, off = S.cfg.machine.rOffset || 0, ev = st.ev, chips = [];
-  if (st.i === 0) chips.push('<span class="chip">Inside of bend faces up</span>');
   if (st.flipPart) chips.push('<span class="chip flip">Flip part over</span>');
+  if (st.ev.handlesOff) chips.push('<span class="chip warn">Clamp handles off for this bend: the part would hit them. Take the punch clamp handles off and clamp the punches with 1/4-20 button head cap screws, then put the handles back after this bend</span>');
   if (st.rotate) chips.push('<span class="chip flip">Rotate to next bend line</span>');
   if (st.ev.dieFallback) chips.push(`<span class="chip warn">Uses the ${st.ev.dieFallback.to.name} instead of the usual ${st.ev.dieFallback.from ? st.ev.dieFallback.from.name : 'die'}: nothing else clears. A different V changes the inside radius and the flange lengths, so make a test bend first</span>`);
-  if (S.plan.unifiedPunch && b.punch.id === S.plan.unifiedPunch) chips.push(`<span class="chip">${b.punch.name} for every bend: one punch for the whole part saves a punch change (the radius comes out a little tighter than drawn)</span>`);
+  if (S.plan.unifiedPunch && b.punch.id === S.plan.unifiedPunch) {}
   else if (b.punch.fallback) chips.push(`<span class="chip warn">${b.punch.name}: none of the punches normally used can make this bend, so the simulator tried the rest of your library</span>`);
-  else if (!b.punch.primary) chips.push(S.cfg.forcePunch ? `<span class="chip">${b.punch.name} (your choice)</span>` : `<span class="chip warn">${b.punch.name} needed</span>`);
+  else if (!b.punch.primary) { if (!S.cfg.forcePunch) chips.push(`<span class="chip warn">${b.punch.name} needed</span>`); }
   if (b.punch.throat) chips.push(`<span class="chip">Gooseneck relief faces ${b.punch.reliefBack ? 'the back gauge' : 'you (front)'}</span>`);
   if (b.foldedContact) chips.push('<span class="chip warn">The back gauge touches a flange bent earlier: check this flange length after the bend</span>');
   { const gr = S.model.groups[st.gid] ? S.model.groups[st.gid].r : 0; if (!b.punch.heavy && gr >= 2.5 && !S.cfg.forcePunch && !S.plan.unifiedPunch && !b.punch.fallback) chips.push(`<span class="chip warn">The heavy duty punch cannot make this bend and no gooseneck has a ${inch(gr)} tip: the ${b.punch.name} is used${b.punch.heavyAlt ? ' (closest fit)' : ' because the 88\u00b0 gooseneck cannot clear either'}, so the inside radius may come out slightly tighter than drawn</span>`); }
@@ -613,32 +617,22 @@ function stepHTML(st, label) {
     if (pl.length) chips.push('<span class="chip flip">Needs the planned ' + pl.map(x => x + '"').join(', ') + ' tooling</span>'); }
   if (b.split) chips.push('<span class="chip flip">Split tooling: ' + b.toolBlocks.length + ' separate blocks</span>');
   if (st.toolChange) chips.push('<span class="chip warn">' + (st.changePunch && !st.changeDie ? 'Punch change only (die stays)' : !st.changePunch && st.changeDie ? 'Die change only (punch stays)' : 'Punch and die change') + ' before this bend' + (st.changeWhy ? ': the ' + st.changeWhy.stack.reduce((x, y) => x + y, 0).toFixed(2).replace(/\.?0+$/, '') + '&quot; stack from the last bend ' + (/beside this bend/.test(st.changeWhy.reason) ? 'would press on the part beside this bend' : 'does not fit here (' + st.changeWhy.reason.replace(/^a part of the sheet hits /, 'the part hits ') + ')') : '') + '</span>');
-  else if (st.i > 0 && !S.unfold) chips.push('<span class="chip good">Same tools as the last bend</span>');
   if (b.handleDownWarn && !S.cfg.machine.handlesDown) chips.push('<span class="chip warn">Keep the punch clamp handles turned up: turned down they would hit the part</span>');
-  if (st.ev.dieStack) chips.push(st.ev.punchWide ? '<span class="chip flip">Wider punch stays in; shorter die under this bend</span>' : '<span class="chip flip">Wider die stays in; shorter punch for this bend</span>');
-  if (st.reuseStack) chips.push('<span class="chip flip">Uses the longer stack already in the brake</span>');
-  if (b.shift) chips.push(`<span class="chip flip">Slide part to the ${b.shift} end of the tools${b.layout && b.layout.pref ? ' (bent flange clears the die)' : ''}</span>`);
-  chips.push(b.fingerPos === 'toe' ? '<span class="chip flip">Short flange: use the gauge\u2019s lower edge</span>' : '<span class="chip">Flange reaches the gauge\u2019s upper edge: use it</span>');
-  if (st.gauge) chips.push('<span class="chip warn">Retract back gauge</span>');
   if (b.angledContact) chips.push('<span class="chip warn">The gauge touches a sloped flange: the length can be off, so measure it after this bend</span>');
-  if (ev.ok && !b.soft.length) chips.push('<span class="chip good">Clears tools</span>');
   const dep = b.depth ? `${inch(-b.depth)} below die shoulders` : '\u2014';
   return `<button class="step" data-i="${st.i}" aria-current="false">
     <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0</span><span class="sub">${ev.length ? inch(ev.length, 2) + ' long' : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
     <dl class="kv">
-      <dt>Back gauge</dt><dd>X ${inch(gaugeRead(b) + off)} <span style="color:var(--muted)">(die centre to the lower edge)</span> \u00b7 R ${inch(gaugeHeight(b))} <span style="color:var(--muted)">(height; 0 = lower finger level with the die top)</span>. Fingers side to side: as shown in the brake view.</dd>
+      <dt>Back gauge</dt><dd>X ${inch(gaugeRead(b) + off)} \u00b7 R ${inch(gaugeHeight(b))}${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>
       ${st.gauge ? `<dt>Gauge retract</dt><dd><b>${gaugeAdvice(st, false)}</b></dd>` : ''}
       ${b.shift ? `<dt>Part position</dt><dd><b>Slide the part to the ${b.shift} end of the tooling</b> (by eye) so the flange already bent clears the die.</dd>` : ''}
       ${b.split ? `<dt>Tool blocks</dt><dd><b>${b.toolBlocks.length} separate blocks, one under each flange.</b> Leave the gap between them empty so the walls formed earlier stand clear of the tooling.</dd>` : ''}
       <dt>Finger</dt><dd>${fingerLabel(b)}</dd>
-      <dt>Legs</dt><dd>${inch(b.backLeg, 2)} against gauge \u00b7 ${inch(b.frontLeg, 2)} toward you</dd>
       <dt>Punch</dt><dd>${b.punch.name}</dd>
       <dt>Die</dt><dd>${ev.die.name}</dd>
       <dt>Punch stack</dt><dd>${stackText0(st.ev.stack)}</dd>
       <dt>Die stack</dt><dd>${stackText0(st.ev.dieStack || st.ev.stack)}${st.ev.dieStack ? '' : ' (same as the punch)'}</dd>
-      <dt>Force</dt><dd>${ev.tons.toFixed(2)} tons (${(ev.tons / S.cfg.machine.tonLimit * 100).toFixed(0)}% of ${S.cfg.machine.tonLimit})</dd>
-      <dt>Punch depth</dt><dd>${dep}</dd>
-    </dl><div class="chips">${chips.join('')}</div></button>`;
+    </dl>${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}</button>`;
 }
 function renderSteps() {
   const el = $('paneSteps'), m = S.model; if (!m) return;
@@ -652,13 +646,12 @@ function renderSteps() {
   const toolSel = `<div class="toolsel"><label>Punch<select id="fpun"><option value="">Auto${autoP ? ' (' + autoP + ')' : ''}</option>${S.cfg.punches.map(p => `<option value="${p.id}"${S.cfg.forcePunch === p.id ? ' selected' : ''}>${p.name}</option>`).join('')}</select></label>` +
     `<label>Die<select id="fdie"><option value="">Auto${autoD ? ' (' + autoD + ')' : ''}</option>${S.cfg.dies.map(d => `<option value="${d.id}"${S.cfg.forceDie === d.id ? ' selected' : ''}>${d.name}</option>`).join('')}</select></label></div>`;
   el.innerHTML = toolSel + (warn.length ? `<p class="note">${warn.join(' ')}</p>` : '') +
-    `<div class="sum"><div><b>File</b><span style="font-size:13px">${S.name}</span></div><div><b>Thickness</b><span>${inch(m.t, 4)}</span></div><div><b>Bends</b><span>${S.steps.length}</span></div><div><b>Peak force</b><span>${tot.toFixed(2)} t</span></div></div>` +
+    `<div class="sum"><div><b>File</b><span style="font-size:13px">${S.name}</span></div><div><b>Thickness</b><span>${inch(m.t, 4)}</span></div></div>` +
     (S.plan.feasible ? '' : blockedNote()) +
-    `<p class="note">Tool pieces to put in: <b>${toolPieces()}</b> \u00b7 Tool changes: <b>${S.plan.toolChanges || 0}</b>${S.plan.toolChanges ? ' (' + [['punch', S.steps.filter(x => x.changePunch).length], ['die', S.steps.filter(x => x.changeDie).length]].filter(x => x[1]).map(x => x[1] + ' ' + x[0]).join(', ') + ')' : ''}. The order keeps tool changes to a minimum: a longer stack is reused when the part can sit on it, and a wider die can stay in while only the punch stack changes.</p>` +
     (S.steps.some(x => x.gauge) ? `<p class="note">Back gauge: ${S.steps.filter(x => x.gauge).length} of ${S.steps.length} bends need the gauge to retract during the stroke because a flange formed earlier swings into the fingers (steps ${S.steps.filter(x => x.gauge).map(x => x.i + 1).join(', ')}). The brake view shows where.</p>` : '') +
     (S.unfold ? `<p class="hint">Unfolding order. Each step undoes the bend that was formed last.</p>`
       : S.orderSrc ? `<p class="note">${S.orderSrc === 'proven' ? 'Using the <b>shop-proven bend order</b> for this part (the order the team has run on the brake).' : 'Using <b>your bend order</b> for this part (saved in this browser).'} Tools and back gauge are planned for this order. <button class="linkbtn" id="ordReset">Use the simulator's suggested order</button></p>`
-      : `<p class="hint">Suggested forming order. Pick a step to see it in the brake view. Use \u25b2 \u25bc on a step to change the order; it is saved for this part.</p>`) +
+      : '') +
     order.map((st, k) => stepHTML(st, S.unfold ? k + 1 : st.i + 1)).join('');
   const pickTool = () => { S.cfg.forcePunch = $('fpun').value || null; S.cfg.forceDie = $('fdie').value || null; saveCfg(); toolsKey = ''; recompute(false); S.dirty = true; };
   $('fpun').onchange = pickTool; $('fdie').onchange = pickTool;
@@ -676,7 +669,7 @@ function stepHitNames(s) {
   if (s._hits) return s._hits; const m = S.model, names = new Set(), b = s.b, act = s.gid;
   for (const p of [0.25, 0.5, 0.75, 1]) { const bp = SM.brakePose(m, s.g, s.formedBefore, p, b.flip, s.ev.die, []), P = bp.pose.pos;
     for (let v = 0; v < m.nV; v += 2) { if (m.zT[v] === 1 && m.edgeOfPiece.has(m.zI[v]) && m.edgeOfPiece.get(m.zI[v]).group === act) continue;
-      const q = bp.toBrake([P[3 * v], P[3 * v + 1], P[3 * v + 2]]), h = SM.obstacleHit(S.cfg, s.ev, b, bp.innerApexZ, q[0], q[1], q[2]); if (h) names.add(h); } }
+      const q = bp.toBrake([P[3 * v], P[3 * v + 1], P[3 * v + 2]]), h = SM.obstacleHit(cfgFor(s.ev), s.ev, b, bp.innerApexZ, q[0], q[1], q[2]); if (h) names.add(h); } }
   return (s._hits = [...names]);
 }
 function blockedNote() {
@@ -713,7 +706,7 @@ function renderBends() {
     rows.push(`<tr><td>${stepOf[b.group]}</td><td>${mang(b.angle).toFixed(1)}\u00b0</td><td>${inch(b.radius)} ${ok ? '\u2713' : '\u26a0'}</td><td>${inch(b.length, 2)}</td><td>${inch(b.bendAllowance, 4)}</td><td>${inch(b.bendDeduction, 4)}</td></tr>`);
   });
   if (mat.field) warn.unshift('FIRST field element (GE file, 0.125&quot; sheet, 0.125&quot; inside radius): unfolded with a 0.125&quot; inside radius and K 0.43, and bent with the 35\u00b0 heavy duty punch, which makes about that radius.');
-  el.innerHTML = `<div class="sum"><div><b>Flat blank</b><span>${inch(S.flat.width, 3)} \u00d7 ${inch(S.flat.height, 3)}</span></div><div><b>K-factor</b><span>${mat.k}</span></div><div><b>${mat.field ? 'Inside R (field element)' : 'Tested inside R'}</b><span>${inch(mat.radius)}</span></div></div>` +
+  el.innerHTML = `<div class="sum"><div><b>K-factor</b><span>${mat.k}</span></div><div><b>${mat.field ? 'Inside R (field element)' : 'Tested inside R'}</b><span>${inch(mat.radius)}</span></div></div>` +
     warn.map(w => `<p class="note">${w}</p>`).join('') +
     `<div class="tw"><table><thead><tr><th>Step</th><th>Angle (machine)</th><th>Inside R</th><th>Length</th><th>BA</th><th>BD</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>
     <p class="foot">Angles are the included angle between the two legs, the way you enter them on the brake: 180\u00b0 is flat, 90\u00b0 is a right-angle flange and 135\u00b0 is a 45\u00b0 bend. BA = (180\u00b0 \u2212 angle) \u00d7 (inside radius + K \u00d7 thickness). BD = 2 \u00d7 (inside radius + thickness) \u00d7 tan((180\u00b0 \u2212 angle) \u00f7 2) \u2212 BA. Blank size is the flat pattern this model unrolls to using your K-factor.</p>`;
@@ -788,11 +781,8 @@ drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSide
 $('aFlip').onclick = () => { if (drawingTab && S.model) drawingTab.toggleFlip(); };
 function selectTab(n) { for (const t of ['Steps', 'Bends', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); }
 ['Steps', 'Bends', 'Drawing', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
-$('vPart').onclick = () => setView('part'); $('vBrake').onclick = () => setView('brake');
 $('gFixed').onclick = () => { S.gaugeMode = 'fixed'; applyAll(); }; $('gRetract').onclick = () => { S.gaugeMode = 'retract'; applyAll(); };
-$('cSide').onclick = () => setCam('side'); $('c3d').onclick = () => setCam('3d');
-function setUnfold(u) { S.unfold = u; $('mFold').setAttribute('aria-pressed', !u); $('mUnfold').setAttribute('aria-pressed', u); S.playing = false; if (S.model) { renderSteps(); if (S.view === 'brake') setHead(u ? 1 : 0); applyAll(); updateBar(); } }
-$('mFold').onclick = () => setUnfold(false); $('mUnfold').onclick = () => setUnfold(true);
+function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { renderSteps(); if (S.view === 'brake') setHead(u ? 1 : 0); applyAll(); updateBar(); } }
 $('bPlay').onclick = () => {
   if (!S.model) return; const N = S.steps.length;
   if (S.playing) { S.playing = false; updateBar(); return; }
@@ -823,7 +813,7 @@ const SAMPLES = [
   { file: 'samples/GE-26507__Tower_Brace.stp', label: 'GE-26507 Tower Brace (FIRST field part)' },
   { file: 'samples/118_UB_Rear.stp', label: 'UB rear (large, about 2 min to plan)' }];
 const DEFAULT_PART = { file: SAMPLES[0].file, name: SAMPLES[0].file.split('/').pop() };
-{ const sel = $('sampleSel'); if (sel) { sel.innerHTML = '<option value="">Sample parts\u2026</option>' + SAMPLES.map((x, i) => `<option value="${i}">${x.label}</option>`).join('');
+{ const sel = $('sampleSel'); if (sel) { sel.innerHTML = '<option value="">Sample parts</option>' + SAMPLES.map((x, i) => `<option value="${i}">${x.label}</option>`).join('');
   sel.addEventListener('change', () => { const x = SAMPLES[+sel.value]; sel.value = ''; if (!x || !S.occt) return;
     setStatus('Loading sample ' + x.label + '\u2026');
     fetch(x.file).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }).then(buf => openBuffer(new Uint8Array(buf), x.file.split('/').pop())).catch(e => showError('Could not load the sample part (' + e.message + ').')); }); } }

@@ -147,6 +147,22 @@
       });
       b.edgeSide = b.plus.far <= b.minus.far ? 'plus' : 'minus';
       b.edgeDist = b[b.edgeSide].far; b.edgePoint = b[b.edgeSide].fp;
+      // the edge the back gauge fingers stop on in the bend plan: the bend line is dimensioned from that edge, because the operator
+      // checks the gauge setting against it (found as an edge parallel to the bend line at the planned gauge distance)
+      const gR = opts && opts.gaugeR && opts.gaugeR[b.i];
+      if (gR != null) { const want = gR; let hit = null;   // flat data is in mm, like the plan
+        for (const [side, sgn] of [['plus', 1], ['minus', -1]]) for (let i = 0; i < outline.length; i++) {
+          const p0 = outline[i], p1 = outline[(i + 1) % outline.length], dx = p1[0] - p0[0], dy = p1[1] - p0[1], l = Math.hypot(dx, dy); if (l < 0.1) continue;
+          if (Math.abs(dx * b.d[1] - dy * b.d[0]) / l > 0.02) continue;
+          const v0 = ((p0[0] - b.c[0]) * b.n[0] + (p0[1] - b.c[1]) * b.n[1]) * sgn, v1 = ((p1[0] - b.c[0]) * b.n[0] + (p1[1] - b.c[1]) * b.n[1]) * sgn;
+          const av = (v0 + v1) / 2; if (Math.abs(v0 - want) < 0.6 && Math.abs(v1 - want) < 0.6 && (!hit || Math.abs(av - want) < Math.abs(hit.far - want))) hit = { side, far: av, fp: [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2] };   // the closest such edge
+        }
+        // no straight edge there (rounded tabs): the farthest point of the outline on that side, when it sits at the gauge distance
+        if (!hit) for (const side of ['plus', 'minus']) if (b[side].fp && Math.abs(b[side].far - want) < 0.6) { hit = { side, far: b[side].far, fp: b[side].fp }; break; }
+        // the stop is the farthest edge on that side: use the very farthest point (a short flat on a rounded tab can sit a hair short of it).
+        // A stop on a lower stretch (beside a nub) keeps the straight edge itself.
+        if (hit && b[hit.side].fp && b[hit.side].far > hit.far && b[hit.side].far - hit.far < 0.6) { hit.far = b[hit.side].far; hit.fp = b[hit.side].fp; }
+        if (hit) { b.gaugeSide = hit.side; b.gaugeFar = hit.far; b.gaugePoint = hit.fp; } }
     });
     return { W, H, t: tn, outline, holes, loops, bends, flipView, F, Z, zTop, view: { ang, X0, X1, Y0, Y1 } };
   }
@@ -190,7 +206,9 @@
   }
 
   /* ---------------- drawing sheet ---------------- */
-  const f2 = mm => (mm / IN).toFixed(2), f3 = mm => (mm / IN).toFixed(3);
+  // snap to 0.0001 in first, so two equal lengths that differ only by mesh noise (0.37499 vs 0.37501) round the same way
+  const snap = mm => Math.round(mm / IN * 1e4) / 1e4, f2 = mm => snap(mm).toFixed(2), f3 = mm => snap(mm).toFixed(3),
+    fW = mm => snap(mm).toFixed(2);   // bend width: 2 places, the way the brake takes it (0.375 -> 0.38)
   const mang = d => 180 - d;
   const angTxt = d => { const a = mang(d), r = Math.round(a); return (Math.abs(a - r) < 0.05 ? r : a.toFixed(1)) + '\u00b0'; };
   const dirTxt = (b, flip) => ((b.dir * (flip ? -1 : 1)) > 0 ? 'UP' : 'DOWN');
@@ -334,8 +352,8 @@
     // are labelled and dimensioned once ("4X ...") and explained in a note, instead of repeating the same callout on every flange
     const notes = [];
     { const byG = new Map(); data.bends.forEach(b => { b._merged = false; b._count = 0; b._note = 0; if (b.group != null) (byG.get(b.group) || byG.set(b.group, []).get(b.group)).push(b); });
-      byG.forEach(L2 => { if (L2.length < 2) return; const b0 = L2[0], far0 = b0.edgePoint && b0[b0.edgeSide] ? b0[b0.edgeSide].far : null;
-        const same = L2.every(b => dirTxt(b, data.flipView) === dirTxt(b0, data.flipView) && Math.abs(b.theta - b0.theta) < 0.5 && (far0 == null ? !b.edgePoint : (b.edgePoint && b[b.edgeSide] && Math.abs(b[b.edgeSide].far - far0) < 0.13)));
+      byG.forEach(L2 => { if (L2.length < 2) return; const lf = b => b.gaugeFar != null ? b.gaugeFar : (b.edgePoint && b[b.edgeSide] ? b[b.edgeSide].far : null), b0 = L2[0], far0 = lf(b0);
+        const same = L2.every(b => dirTxt(b, data.flipView) === dirTxt(b0, data.flipView) && Math.abs(b.theta - b0.theta) < 0.5 && (far0 == null ? lf(b) == null : (lf(b) != null && Math.abs(lf(b) - far0) < 0.13)));
         if (!same) return;
         const rep = L2.slice().sort((a, c) => (a.c[0] + a.d[0] * a.t0) - (c.c[0] + c.d[0] * c.t0) || (a.c[1] - c.c[1]))[0];
         L2.forEach(b => { b._merged = b !== rep; }); rep._count = L2.length; rep._note = notes.length + 1;
@@ -343,7 +361,7 @@
         const S0 = X([rep.c[0] + rep.d[0] * (rep.t0 + rep.t1) / 2, rep.c[1] + rep.d[1] * (rep.t0 + rep.t1) / 2]), Cn = X([data.W / 2, data.H / 2]), dS0 = dirI(rep.d);
         const where = Math.abs(dS0[0]) > 0.7 ? (S0[1] < Cn[1] ? 'TOP' : 'BOTTOM') : (S0[0] < Cn[0] ? 'LEFT' : 'RIGHT');
         const words = ['', '', 'BOTH', 'ALL THREE', 'ALL FOUR', 'ALL FIVE', 'ALL SIX', 'ALL SEVEN', 'ALL EIGHT'];
-        notes.push(L2.length + 'X ' + dirTxt(b0, data.flipView) + ' ' + angTxt(b0.theta) + ' ON THE ' + where + ' BEND LINE: ' + (words[L2.length] || 'ALL ' + L2.length) + ' FLANGES ARE BENT TOGETHER IN ONE STROKE' + (far0 != null ? ', ' + f3(far0) + ' FROM THE EDGE' : '') + '. SHOWN ONCE.');
+        notes.push(L2.length + 'X ' + dirTxt(b0, data.flipView) + ' ' + angTxt(b0.theta) + ' ON THE ' + where + ' BEND LINE: ' + (words[L2.length] || 'ALL ' + L2.length) + ' FLANGES ARE BENT TOGETHER IN ONE STROKE' + (far0 != null ? ', ' + f3(far0) + ' FROM THE EDGE' : '') + '. TOTAL BEND WIDTH ' + fW(L2.reduce((a, b) => a + b.width, 0)) + '. SHOWN ONCE.');
       }); }
     data.bends.forEach(b => {
       const sg = b.edgeSide === 'plus' ? 1 : -1, nOut = dirI([b.n[0] * sg, b.n[1] * sg]);
@@ -351,15 +369,16 @@
       const e0 = X([b.c[0] + b.d[0] * b.t0, b.c[1] + b.d[1] * b.t0]), e1 = X([b.c[0] + b.d[0] * b.t1, b.c[1] + b.d[1] * b.t1]);
       const off = (b[b.edgeSide].far * k) + 0.42;
       { const dS0 = dirI(b.d), pa0 = e0[0] * dS0[0] + e0[1] * dS0[1], pb0 = e1[0] * dS0[0] + e1[1] * dS0[1], wk = f2(b.width) + '|' + Math.round(Math.abs(dS0[0]) * 10) + '|' + [pa0, pb0].map(v => Math.round(Math.abs(v) * 20)).sort().join(',');
-        if (!widthSeen.has(wk)) { widthSeen.add(wk); const o2 = laneOff(e0, e1, nOut, off); dim(e0, e1, nOut, o2 == null ? off : o2, f2(b.width), 0); } }
-      // bend line location, measured from the free edge (or to the next bend line)
+        if (!widthSeen.has(wk)) { widthSeen.add(wk); const o2 = laneOff(e0, e1, nOut, off); dim(e0, e1, nOut, o2 == null ? off : o2, fW(b.width), 0); } }
+      // bend line location, measured from the free edge (or to the next bend line); from the back gauge edge when the plan gives it
+      const lsg = (b.gaugeSide || b.edgeSide) === 'plus' ? 1 : -1;
       const w0 = b.t1 - b.t0, mid = (b.t0 + b.t1) / 2, thr = 0.07 / k;
       const segScore = (A, B) => { let sc = 0; const dx = B[0] - A[0], dy = B[1] - A[1], L2 = dx * dx + dy * dy || 1; for (const q of holeDense) { let t = ((q[0] - A[0]) * dx + (q[1] - A[1]) * dy) / L2; t = Math.max(0, Math.min(1, t)); if (Math.hypot(A[0] + dx * t - q[0], A[1] + dy * t - q[1]) < thr) sc++; } return sc; };
       let ttE = null;
-      if (b.edgePoint && !b._merged) {
-        const ua = q => (q[0] - b.c[0]) * b.d[0] + (q[1] - b.c[1]) * b.d[1], un = q => ((q[0] - b.c[0]) * b.n[0] + (q[1] - b.c[1]) * b.n[1]) * sg;
+      if ((b.gaugePoint || b.edgePoint) && !b._merged) {
+        const ua = q => (q[0] - b.c[0]) * b.d[0] + (q[1] - b.c[1]) * b.d[1], un = q => ((q[0] - b.c[0]) * b.n[0] + (q[1] - b.c[1]) * b.n[1]) * lsg;
         // the free edge: the straight edge parallel to the bend line that runs along most of it (not a corner of some other tab)
-        let far = b[b.edgeSide].far; { const cov = new Map(), ol = data.outline;
+        let far = b.gaugeFar != null ? b.gaugeFar : b[b.edgeSide].far; if (b.gaugeFar == null) { const cov = new Map(), ol = data.outline;
           for (let i = 0; i < ol.length; i++) { const p0 = ol[i], p1 = ol[(i + 1) % ol.length], dx = p1[0] - p0[0], dy = p1[1] - p0[1], l = Math.hypot(dx, dy); if (l < 1) continue;
             if (Math.abs(dx * b.d[1] - dy * b.d[0]) / l > 0.02) continue; const v0 = un(p0), v1 = un(p1); if (v0 < 0.5 || Math.abs(v0 - v1) > 0.05) continue;
             const a0 = Math.max(b.t0, Math.min(ua(p0), ua(p1))), a1 = Math.min(b.t1, Math.max(ua(p0), ua(p1))); if (a1 - a0 < 0.5) continue;
@@ -374,13 +393,13 @@
           const cands = [];
           for (const s2 of [1, -1]) {
             const ttS = s2 > 0 ? Math.max(...tts) : Math.min(...tts);
-            const A = [b.c[0] + b.d[0] * ttS, b.c[1] + b.d[1] * ttS], B = [A[0] + b.n[0] * sg * far, A[1] + b.n[1] * sg * far];
+            const A = [b.c[0] + b.d[0] * ttS, b.c[1] + b.d[1] * ttS], B = [A[0] + b.n[0] * lsg * far, A[1] + b.n[1] * lsg * far];
             // the part's reach in this direction within the band between the bend line and the edge
             let ext = s2 * ttS; for (const q of dense2) { const v = un(q); if (v > -0.5 && v < far + 0.5) ext = Math.max(ext, s2 * ua(q)); }
             const offIn = (ext - s2 * ttS) * k + 0.3;
             // the extension line from the edge corner must run in the clear (not back across the part)
             let clear = true; for (let j = 1; j <= 24 && clear; j++) { const dq = s2 * (j / 24) * (offIn / k);
-              const q = [B[0] + b.n[0] * sg * 0.6 + b.d[0] * dq, B[1] + b.n[1] * sg * 0.6 + b.d[1] * dq]; if (inside(q)) clear = false;
+              const q = [B[0] + b.n[0] * lsg * 0.6 + b.d[0] * dq, B[1] + b.n[1] * lsg * 0.6 + b.d[1] * dq]; if (inside(q)) clear = false;
               const tq = ttS + dq; if (s2 * tq > s2 * (s2 > 0 ? b.t1 : b.t0) + 1) { const q1 = [b.c[0] + b.d[0] * tq + b.n[0] * 0.6, b.c[1] + b.d[1] * tq + b.n[1] * 0.6], q2 = [b.c[0] + b.d[0] * tq - b.n[0] * 0.6, b.c[1] + b.d[1] * tq - b.n[1] * 0.6]; if (inside(q1) || inside(q2)) clear = false; } }
             if (clear) cands.push({ A, B, ttS, s2, offIn });
           }
@@ -396,14 +415,14 @@
           let best = null;
           for (let i = 2; i <= 46; i++) {
             const tt = b.t0 + w0 * i / 48, ok = dense2.some(q => Math.abs(ua(q) - tt) < 1.5 && Math.abs(un(q) - far) < 0.1); if (!ok) continue;
-            const A = [b.c[0] + b.d[0] * tt, b.c[1] + b.d[1] * tt], B = [A[0] + b.n[0] * sg * far, A[1] + b.n[1] * sg * far], endD = Math.min(tt - b.t0, b.t1 - tt) * k;
+            const A = [b.c[0] + b.d[0] * tt, b.c[1] + b.d[1] * tt], B = [A[0] + b.n[0] * lsg * far, A[1] + b.n[1] * lsg * far], endD = Math.min(tt - b.t0, b.t1 - tt) * k;
             const SA = X(A), SB = X(B), ux = SB[0] - SA[0], uy = SB[1] - SA[1], ul = Math.hypot(ux, uy) || 1, tw2 = twid(f3(far), false) * 0.115 / 2 + 0.03, mc = [(SA[0] + SB[0]) / 2, (SA[1] + SB[1]) / 2];
             const tbox = sd => { const cx = mc[0] - uy / ul * 0.09 * sd, cy = mc[1] + ux / ul * 0.09 * sd, hx = Math.abs(ux / ul) * tw2 + Math.abs(uy / ul) * 0.08, hy = Math.abs(uy / ul) * tw2 + Math.abs(ux / ul) * 0.08; return [cx - hx, cy - hy, cx + hx, cy + hy]; };
             const textBad = [1, -1].every(sd => { const bb = tbox(sd); return hit(bb) || holeBoxes.some(q => bb[0] < q[2] && bb[2] > q[0] && bb[1] < q[3] && bb[3] > q[1]); });
             const sc = segScore(A, B) * 2 + Math.abs(tt - mid) / (w0 || 1) * 2 + segHits(SA, SB) * 6 + (endD < 0.7 ? 3 : 0) + (textBad ? 4 : 0);
             if (!best || sc < best.sc) best = { sc, A, B, tt };
           }
-          if (!best) { const A = [b.edgePoint[0] - b.n[0] * sg * far, b.edgePoint[1] - b.n[1] * sg * far]; best = { A, B: b.edgePoint, tt: ua(A) }; }
+          if (!best) { const A = [(b.gaugePoint || b.edgePoint)[0] - b.n[0] * lsg * far, (b.gaugePoint || b.edgePoint)[1] - b.n[1] * lsg * far]; best = { A, B: (b.gaugePoint || b.edgePoint), tt: ua(A) }; }
           if (typeof window !== 'undefined' && window.__dimDbg) console.log('IN', b.i, f3(far), JSON.stringify(best && best.sc), tts.length, best && segScore(best.A, best.B), best && segHits(X(best.A), X(best.B)), best && ((best.tt - b.t0) / w0).toFixed(2));
           ttE = best.tt; leaderMode = true; dim(X(best.B), X(best.A), dirI(b.d), 0, (b._count ? b._count + 'X ' : '') + f3(far), 1); leaderMode = false;
         }
@@ -420,6 +439,36 @@
         dim(X(best.A), X(best.B), dirI(b.d), 0, f3(os.next.u), 1);
       }
     });
+    // flanges on one bend line bent together in one stroke: the brake wants the total bent width, so add it up for the operator
+    { const byG = new Map(); data.bends.forEach(b => { if (b.group != null) (byG.get(b.group) || byG.set(b.group, []).get(b.group)).push(b); });
+      byG.forEach(L2 => { if (L2.length < 2) return;
+        const tot = L2.reduce((a, b) => a + b.width, 0), b0 = L2[0], dS0 = dirI(b0.d), sg0 = b0.edgeSide === 'plus' ? 1 : -1, nO = dirI([b0.n[0] * sg0, b0.n[1] * sg0]);
+        const ends = []; L2.forEach(b => { ends.push(X([b.c[0] + b.d[0] * b.t0, b.c[1] + b.d[1] * b.t0]), X([b.c[0] + b.d[0] * b.t1, b.c[1] + b.d[1] * b.t1])); });
+        const pr = q => q[0] * dS0[0] + q[1] * dS0[1]; ends.sort((p, q) => pr(p) - pr(q));
+        // both ends on one line square to the flanges, at the outermost point the flanges reach
+        const on = q => q[0] * nO[0] + q[1] * nO[1], base = Math.max(...ends.map(on)), lift = q => { const d = base - on(q); return [q[0] + nO[0] * d, q[1] + nO[1] * d]; };
+        const P1 = lift(ends[0]), P2 = lift(ends[ends.length - 1]), far = Math.max(...L2.map(b => b[b.edgeSide].far)) * k;
+        const txt = 'TOTAL BEND WIDTH ' + fW(tot), tw = twid(txt, true) * 0.115;
+        let ang = Math.atan2(P2[1] - P1[1], P2[0] - P1[0]) * R2D; if (ang > 90) ang -= 180; if (ang <= -90) ang += 180;
+        const c = Math.cos(ang * D2R), sn = Math.sin(ang * D2R), hw = tw / 2 + 0.05, hh = 0.09;
+        // first lane past the width dimensions where the whole box is on the sheet and clear of the part, numbers and dimension lines
+        let pick = null;
+        for (let st = 0; st < 10 && !pick; st++) {
+          const of = far + 0.42 + 0.22 + st * 0.2, mx = (P1[0] + P2[0]) / 2 + nO[0] * of, my = (P1[1] + P2[1]) / 2 + nO[1] * of;
+          const cr = (u, v) => [mx + c * u - sn * v, my + sn * u + c * v], xs = [cr(-hw, -hh), cr(hw, -hh), cr(hw, hh), cr(-hw, hh)];
+          const bb = [Math.min(...xs.map(q => q[0])), Math.min(...xs.map(q => q[1])), Math.max(...xs.map(q => q[0])), Math.max(...xs.map(q => q[1]))];
+          if (bb[0] < 0.45 || bb[1] < 0.45 || bb[2] > 7.0 || bb[3] > 5.45) continue;
+          if (boxes.some(q => bb[0] < q[2] && bb[2] > q[0] && bb[1] < q[3] && bb[3] > q[1])) continue;
+          if (dimSegs.some(sg2 => segBox(sg2[0], sg2[1], bb))) continue;
+          let hitPart = false; for (let u = 0; u <= 8 && !hitPart; u++) for (let v = 0; v <= 2 && !hitPart; v++) if (inside(Xi([bb[0] + (bb[2] - bb[0]) * u / 8, bb[1] + (bb[3] - bb[1]) * v / 2]))) hitPart = true;
+          if (hitPart) continue;
+          pick = { mx, my, xs, bb };
+        }
+        if (!pick) return;   // no room: the total is still in the note
+        Pg([pick.xs], { w: 0.01, fill: '#ffffff' });
+        Tx(pick.mx - sn * 0.04, pick.my + c * 0.04, txt, { anchor: 'middle', size: 0.115, bold: true, rot: ang });
+        boxes.push(pick.bb);
+      }); }
     const bendSegs = data.bends.map(b => [X([b.c[0] + b.d[0] * b.t0, b.c[1] + b.d[1] * b.t0]), X([b.c[0] + b.d[0] * b.t1, b.c[1] + b.d[1] * b.t1]), b]);
     data.bends.forEach(b => {
       const txt0 = (b._count ? b._count + 'X ' : '') + dirTxt(b, data.flipView) + ' ' + angTxt(b.theta) + (b._note ? ' (NOTE ' + b._note + ')' : ''), tw = twid(txt0, true) * 0.13;

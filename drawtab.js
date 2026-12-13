@@ -1,6 +1,6 @@
 /* Drawing tab: flat-pattern bend drawing, shown in the page and downloadable as PDF / SVG. */
 import * as THREE from 'three';
-const IN = 25.4, fmt3 = mm => { let s = (mm / IN).toFixed(3); if (s.endsWith('0')) s = s.slice(0, -1); return s; };
+const IN = 25.4, fmt3 = mm => { let s = (Math.round(mm / IN * 1e4) / 1e4).toFixed(3); if (s.endsWith('0')) s = s.slice(0, -1); return s; };
 
 function folded(SM, D, m, data) {
   const nV = m.nV, pos = new Float32Array(nV * 3), nor = new Float32Array(nV * 3);
@@ -23,9 +23,10 @@ function folded(SM, D, m, data) {
   m.edges.forEach(e => { const t = T1[e.parent], a = e.ax; const w = new THREE.Vector3(t[0] * a[0] + t[1] * a[1] + t[2] * a[2], t[4] * a[0] + t[5] * a[1] + t[6] * a[2], t[8] * a[0] + t[9] * a[1] + t[10] * a[2]).applyQuaternion(q).normalize(); axis[e.i] = w; });
   const idx = m.mesh.idx;
   // cut the folded part with a plane square to `nd`: returns 3D segments of the cross-section
-  function cut(nd, c) {
+  function cut(nd, c, keep) {
     const out = [], P = i => [tp[3 * i], tp[3 * i + 1], tp[3 * i + 2]];
     for (let t = 0; t < idx.length; t += 3) {
+      if (keep && !keep(idx[t])) continue;
       const ids = [idx[t], idx[t + 1], idx[t + 2]], s = ids.map(i => tp[3 * i] * nd.x + tp[3 * i + 1] * nd.y + tp[3 * i + 2] * nd.z - c);
       if ((s[0] > 0 && s[1] > 0 && s[2] > 0) || (s[0] < 0 && s[1] < 0 && s[2] < 0)) continue;
       const pts = [];
@@ -114,7 +115,13 @@ function folded(SM, D, m, data) {
       const loops = sg => { const par = new Map(), fd = x => { while (par.get(x) !== x) { par.set(x, par.get(par.get(x))); x = par.get(x); } return x; }, key = q => Math.round(q[0] * 50) + ',' + Math.round(q[1] * 50) + ',' + Math.round(q[2] * 50);
         sg.forEach(p => { const a = key(p[0]), b = key(p[1]); if (!par.has(a)) par.set(a, a); if (!par.has(b)) par.set(b, b); par.set(fd(a), fd(b)); }); const rs = new Set(); par.forEach((_, k2) => rs.add(fd(k2))); return rs.size; };
       const cuts = [];
-      for (const cd of all) { if (bad.some(b => cd.c > b[0] && cd.c < b[1])) continue; const sg = cut(nd, cd.c); let L = 0, Lf = 0; sg.forEach(p => { const l = Math.hypot(p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]); if (p.flat) Lf += l; else L += l; }); if (Lf > 0.02 * L || !sg.length) continue; cuts.push({ sg, n: loops(sg) }); }
+      // only the bends of this view and the panels they join: a flange bent along another (non-parallel) line would show as a
+      // fan of shifted outlines, one per cut, which nobody can measure
+      let keep = null;
+      if (grp) { const pan = new Set(), bnd = new Set();
+        m.edges.forEach(e => { if (grp.ids.has(e.i)) { pan.add(e.parent); pan.add(e.child); bnd.add(e); } });
+        keep = v => m.zT[v] === 0 ? pan.has(m.zI[v]) : m.zT[v] === 1 ? bnd.has(m.edgeOfPiece.get(m.zI[v])) : false; }
+      for (const cd of all) { if (bad.some(b => cd.c > b[0] && cd.c < b[1])) continue; const sg = cut(nd, cd.c, keep); let L = 0, Lf = 0; sg.forEach(p => { const l = Math.hypot(p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]); if (p.flat) Lf += l; else L += l; }); if (Lf > 0.02 * L || !sg.length) continue; cuts.push({ sg, n: loops(sg) }); }
       const nMin = Math.min(...cuts.map(c => c.n));
       for (const cc of cuts) { if (cc.n > nMin) continue; const sg = cc.sg;
         sg.forEach(p => { const a2 = p.map(q => { v.set(q[0] - ctr.x, q[1] - ctr.y, q[2] - ctr.z); return [v.dot(r), v.dot(u)]; }); const key = a2.map(z => Math.round(z[0] * 20) + ',' + Math.round(z[1] * 20)).sort().join('|'); if (!segsU.has(key)) segsU.set(key, a2); }); }
@@ -214,7 +221,8 @@ export function initDrawingTab({ SM, S, $, onFlip, saveCfgKey = 'bearDrawingFiel
   const baseName = () => (S.name || 'part').replace(/\.(stp|step)$/i, '');
   function build() {
     const m = S.model; if (!m) return null;
-    const data = D.flatData(SM, m, { flipView: curFlip() });
+    const gaugeR = {}; (S.steps || []).forEach(st => { const R = st.ev && st.ev.ok && st.ev.best && st.ev.best.R; if (R > 0) m.edges.forEach(e => { if (e.group === st.gid) gaugeR[e.i] = R; }); });
+    const data = D.flatData(SM, m, { flipView: curFlip(), gaugeR });
     const fold = folded(SM, D, m, data);
     const mat = SM.matchMaterial(S.cfg, m.t, m);
     const matName = (mat && (mat.name || mat.id)) ? String(mat.name || mat.id) : 'Aluminum 5052';
@@ -246,23 +254,21 @@ export function initDrawingTab({ SM, S, $, onFlip, saveCfgKey = 'bearDrawingFiel
   function html() {
     if (!S.model) return '<p class="hint">Open a STEP file to make its drawing.</p>';
     const v = (id, label, val) => `<label class="drwf"><span>${label}</span><input id="${id}" value="${String(val).replace(/"/g, '&quot;')}"></label>`;
-    return `<div class="drwbar"><button class="btn" id="drwPdf">Download PDF</button><button class="btn" id="drwSvgBtn">Download SVG</button><button class="btn" id="drwDxf" title="Flat pattern at full size, in inches, for the laser / waterjet or CAD">Download DXF</button><button class="btn" id="drwStep" title="The unfolded part as a 3D solid, A side on top">Download flat STEP</button><button class="btn" id="drwBig">View full size</button></div>
-<div class="drwbar"><button class="btn" id="drwFlip">Flip A side</button><span class="hint" style="margin:0">The A side faces you in the front view and is the blue face marked &ldquo;A&rdquo; in the 3D view${curFlip() ? '' : ' (flipped for this part)'}. The choice is saved for each part.</span></div>
+    return `<div class="drwbar"><button class="btn" id="drwPdf">Download PDF</button><button class="btn" id="drwSvgBtn">Download SVG</button><button class="btn" id="drwDxf" title="Flat pattern at full size, in inches, for the laser / waterjet or CAD">Download DXF</button><button class="btn" id="drwStep" title="The unfolded part as a 3D solid, A side on top">Download flat STEP</button></div>
+
 <p class="hint" id="drwStatus"></p>
 <div class="drwprev" id="drwSvg"></div>
-<details class="drwdet"><summary>Title block</summary><div class="drwfields">${v('drwTeam', 'Team', F.team)}${v('drwTeamName', 'Name', F.teamName)}${v('drwSeason', 'Season', F.season)}${v('drwMat', 'Material', F.material != null ? F.material : 'Aluminum 5052')}${v('drwFile', 'Drawing name', F.fileName != null ? F.fileName : baseName())}</div></details>
-<p class="hint">Bend lines are at the centre of each bend. Angles are what you enter on the brake (flat = 180&deg;, a 45&deg; bend = 135&deg;). &ldquo;Up&rdquo; and &ldquo;down&rdquo; are as seen in the front view. Flange lengths in the folded views are outside dimensions.</p>`;
+<details class="drwdet"><summary>Title block</summary><div class="drwfields">${v('drwTeam', 'Team', F.team)}${v('drwTeamName', 'Name', F.teamName)}${v('drwSeason', 'Season', F.season)}${v('drwMat', 'Material', F.material != null ? F.material : 'Aluminum 5052')}${v('drwFile', 'Drawing name', F.fileName != null ? F.fileName : baseName())}</div></details>`;
   }
   function render() {
     pane.innerHTML = html(); if (!S.model) return;
     const bind = (id, k) => $(id).addEventListener('input', e => { F[k] = e.target.value; save(); clearTimeout(bind.t); bind.t = setTimeout(refresh, 250); });
     bind('drwTeam', 'team'); bind('drwTeamName', 'teamName'); bind('drwSeason', 'season'); bind('drwMat', 'material'); bind('drwFile', 'fileName');
-    $('drwFlip').onclick = () => setFlip(!curFlip());
     $('drwPdf').onclick = async () => { await refresh(); await saveFile(($('drwFile') ? $('drwFile').value : baseName()).replace(/[^\w .-]/g, '') + ' flat pattern.pdf', D.toPDF(cache.sheet, { title: baseName() + ' flat pattern' })); };
     $('drwDxf').onclick = async () => { await refresh(); await saveFile(($('drwFile') ? $('drwFile').value : baseName()).replace(/[^\w .-]/g, '') + ' flat pattern.dxf', D.toDXF(cache.data)); };
     $('drwStep').onclick = async () => { await refresh(); const nm = ($('drwFile') ? $('drwFile').value : baseName()).replace(/[^\w .-]/g, ''); await saveFile(nm + ' flat pattern.step', D.toSTEP(cache.data, { t: S.model.t, name: nm + ' flat pattern' })); };
     $('drwSvgBtn').onclick = async () => { await refresh(); await saveFile(($('drwFile') ? $('drwFile').value : baseName()).replace(/[^\w .-]/g, '') + ' flat pattern.svg', D.toSVG(cache.sheet, true)); };
-    $('drwBig').onclick = $('drwSvg').onclick = () => {
+    $('drwSvg').onclick = () => {
       const ov = document.createElement('div'); ov.className = 'drwov'; ov.innerHTML = '<button class="btn drwx">Close</button><div class="drwbig"></div>'; ov.querySelector('.drwbig').innerHTML = D.toSVG(cache.sheet).replace(/width="[^"]*in" height="[^"]*in"/, 'width="100%"');
       ov.querySelector('button').onclick = () => ov.remove(); document.addEventListener('keydown', function k(e) { if (e.key === 'Escape') { ov.remove(); document.removeEventListener('keydown', k); } }); document.body.appendChild(ov);
     };

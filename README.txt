@@ -29,8 +29,12 @@ MACHINE FRAME (from the team's T-SlotBase.stp)
 The collision check now includes the 1" bed plate under the T-slot base (9.25" deep) and the two 1" side
 frames. The frames stand 29.1" apart (inside faces), centred on the tool stack, behind the die. Their
 C-shaped throat is 5.43" deep behind the die centre. A part wider than 29.1" with a flange that points
-back past the throat is reported as hitting "the machine side frame". In the side view the frame
-nearest the camera is hidden so it does not block the view; the far one shows the throat outline.
+back past the throat is reported as hitting "the machine side frame".
+
+3D VIEW
+The 3D view always shows the part at the brake, forming. The Part/Brake, Form/Unfold and Side/3D buttons
+were removed: step back with the play bar's back button to see a bend undone. The header shows the name
+of the open file.
 
 BEND ORDER
 The Steps tab suggests an order (fewest tool changes and pieces). Use the up/down arrows on a step to set your own
