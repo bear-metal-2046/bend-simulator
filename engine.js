@@ -85,8 +85,8 @@ SM.defaultConfig = () => ({
   ],
   gooseRelief: 'auto',   // 'auto' = either way round, whichever keeps folded flanges off the back gauge; or 'front' / 'back'
   // tooling segments on hand (inches): the dies and the 30 deg punch (two 2" pieces each); other punches list their own
-  segments: [1, 2, 2, 4, 8, 16], plannedSegments: [1.25, 1.5, 1.75], usePlanned: false, stackGapMax: 0.25, stackShortMax: 0.375,
-  machine: { fingerWidth: 50.8, fingerBody: 76.2, fingerFoot: 25.4, fingerBelow: 9.525, slotW: 31.78, slotD: 29.2, fingerCount: 2, tonLimit: 25, bedLength: 33 * 25.4, rMin: 0, rMax: 4.8 * 25.4, fingerDieGap: 0, gaugeMargin: 6.35, tableHalf: 30, baseH: 30.23, slotHalf: 6.92, slotDepth: 13.34, bedHalf: 420.29, fingerHeight: 9.525, strokeLimit: 4 * 25.4, daylight: 9 * 25.4 },
+  segments: [1, 2, 2, 4, 8, 16], plannedSegments: [1.25, 1.5, 1.75], usePlanned: false, stackGapMax: 0.38, stackShortMax: 0.38,   // until the 1.25/1.5/1.75 in pieces arrive: then 0.25 gap and 0.125 per end (0.25 total)
+  machine: { fingerWidth: 50.8, fingerBody: 76.2, fingerFoot: 25.4, fingerBelow: 9.525, slotW: 31.78, slotD: 29.2, fingerCount: 2, tonLimit: 25, bedLength: 33 * 25.4, rMin: 0, rMax: 4.8 * 25.4, fingerDieGap: 0, fingerLift: 0.254, gaugeMargin: 6.35, tableHalf: 30, baseH: 30.23, slotHalf: 6.92, slotDepth: 13.34, bedHalf: 420.29, fingerHeight: 9.525, strokeLimit: 4 * 25.4, daylight: 9 * 25.4 },
 });
 
 /* =====================================================================
@@ -582,7 +582,7 @@ SM.toolStacks = function (cfg, bendLen, pool) {
   const seen = new Map();
   // shop practice: pieces may be spread with a gap (up to stackGapMax each) to reach an odd length, and the stack may stop a little
   // short of the bend ends (stackShortMax in total, i.e. about 1/8 in of unpunched flange at each side works fine)
-  const gapMax = (cfg.stackGapMax != null ? cfg.stackGapMax : 0.25) * 25.4, shortMax = (cfg.stackShortMax != null ? cfg.stackShortMax : 0.375) * 25.4;
+  const gapMax = (cfg.stackGapMax != null ? cfg.stackGapMax : 0.38) * 25.4, shortMax = (cfg.stackShortMax != null ? cfg.stackShortMax : 0.38) * 25.4;
   const cnt = new Array(kinds.length).fill(0);
   const memoKey = Math.round(bendLen * 10) + '|' + pool.join(',') + '|' + gapMax + '|' + shortMax;
   SM._stkMemo = SM._stkMemo || new Map(); if (SM._stkMemo.has(memoKey)) return SM._stkMemo.get(memoKey);
@@ -590,7 +590,19 @@ SM.toolStacks = function (cfg, bendLen, pool) {
     if (i === kinds.length || sum >= bendLen - 0.01) {   // once the pieces cover the bend, adding more only makes it worse
       if (!c) return; const gapRoom = (c - 1) * gapMax;
       if (sum + gapRoom + shortMax + 0.01 < bendLen) return;
-      const gap = c > 1 ? Math.min(gapMax, Math.max(0, (bendLen - sum) / (c - 1))) : 0, len = sum + gap * (c - 1), short = Math.max(0, bendLen - len);
+      // spread the leftover so the gap between pieces about equals the two end overhangs added together, in 1/16 in steps
+      const left = bendLen - sum; let gap = 0;
+      if (c > 1 && left > 0.01) {
+        const st = 25.4 / 16; let best = null;
+        for (let k = 0; k * st <= gapMax + 0.01; k++) {
+          const g = k * st, o = left - g * (c - 1);
+          if (o < -0.01) break; if (o > shortMax + 0.01) continue;
+          const d = Math.abs(o - g); if (!best || d < best.d - 0.01) best = { g, d };
+        }
+        if (!best) return; gap = best.g;
+      }
+      const len = sum + gap * (c - 1), short = Math.max(0, bendLen - len);
+      if (short > shortMax + 0.01) return;
       const parts = []; kinds.forEach((k, j) => { for (let q = 0; q < cnt[j]; q++) parts.push(k.len); });
       const key = parts.join('+'), score = c * SM.TOOL_PIECE_COST + Math.max(0, len - bendLen) / 25.4 * SM.TOOL_EXTRA_PER_IN + (gap > 0.01 ? 0.15 : 0) + short / 25.4 * 0.8;
       const g3 = +(gap / 25.4).toFixed(3);
@@ -605,7 +617,7 @@ SM.toolStacks = function (cfg, bendLen, pool) {
   if (SM._stkMemo.size > 2000) SM._stkMemo.clear(); SM._stkMemo.set(memoKey, res); return res;
 };
 SM.toolStack = function (cfg, bendLen, pool) { const l = SM.toolStacks(cfg, bendLen, pool); return l.length ? { length: l[0].length, parts: l[0].parts, gap: l[0].gap } : null; };
-SM.shortMax = cfg => (cfg.stackShortMax != null ? cfg.stackShortMax : 0.375) * 25.4;
+SM.shortMax = cfg => (cfg.stackShortMax != null ? cfg.stackShortMax : 0.38) * 25.4;
 
 SM.longEdges = function (m) {   // indices (into the edge list) of mesh edges longer than 3 mm in the flat state: points are sampled along these
   if (m._longE) return m._longE;
@@ -976,11 +988,11 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
       const R = fr.R, Rr = R + off, ci = [];
       // upper edge: the lower finger sticks out a finger-foot (1") in front of it. That nose must stay behind the die, also when the
       // fingers sit beside a short tool stack; a short flange that would bring it in over the die uses the lower edge instead
-      if (!toe && R - foot < die.width / 2 - 0.5) { res[orient] = null; continue; }
+      if (!toe && R - foot < die.width / 2 + 0.01) { res[orient] = null; continue; }   // shop rule: upper edge only when the lower finger (X) is at least half the die width behind the die centre
       // lower edge in front of the back of the die (X < die half width): the machine raises R until the bottom of the lower finger clears the die top
       // R for the lower edge, as BendCut sets it: lower edge over the die (X < die half width) -> raise until the finger bottom sits on
       // the die top (R = finger depth, no gap: the fingers pivot); otherwise centre the sheet thickness on the lower finger's face
-      if (toe) zo = R < die.width / 2 ? below : (below + t) / 2; { const xs = pts.filter(q => q[1] > R - 1 && q[1] < R + 1 && q[2] <= zhi && q[2] > zlo).map(q => q[0]).sort((a, b) => a - b); let st = xs[0], pv = xs[0]; for (let i = 1; i < xs.length; i++) { if (xs[i] - pv > 3) { ci.push([st, pv]); st = xs[i]; } pv = xs[i]; } if (xs.length) ci.push([st, pv]); }
+      if (toe) zo = R < die.width / 2 ? below + (mach.fingerLift != null ? mach.fingerLift : 0.254) : (below + t) / 2;   // over the die: 0.010 in clear of the die top { const xs = pts.filter(q => q[1] > R - 1 && q[1] < R + 1 && q[2] <= zhi && q[2] > zlo).map(q => q[0]).sort((a, b) => a - b); let st = xs[0], pv = xs[0]; for (let i = 1; i < xs.length; i++) { if (xs[i] - pv > 3) { ci.push([st, pv]); st = xs[i]; } pv = xs[i]; } if (xs.length) ci.push([st, pv]); }
       const hits = fx => {   // finger solid (riser at Rr, ledge top at zo) against the die and the punch at every stroke sample
         const overD = dblocks.some(bk => fx + half > bk[0] && fx - half < bk[1]), overP = blocks.some(bk => fx + half > bk[0] && fx - half < bk[1]);
         if (!overD && !overP) return false;

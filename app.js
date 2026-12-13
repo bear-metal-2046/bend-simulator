@@ -25,7 +25,7 @@ function mergeCfg(base, saved) {
   { const d = SM.defaultConfig(); [['punches', d.punches], ['dies', d.dies]].forEach(([k, def]) => base[k].forEach(t => { if (!t.segments || !t.segments.length) { const o = def.find(x => x.id === t.id); t.segments = ((o && o.segments) || base.segments || []).slice(); } })); }   // punches saved before the measured profile are dropped
   for (const k of ['uts']) if (saved[k] !== undefined) base[k] = saved[k];
   if (saved.usePlanned !== undefined && saved.plannedV3) base.usePlanned = saved.usePlanned;   // planned 1.25/1.5/1.75 in sizes are on back order: off until switched on again   // older saves predate the planned-sizes default
-  if (saved.shortV === 2) { ['stackGapMax', 'stackShortMax'].forEach(k => { if (saved[k] != null) base[k] = saved[k]; }); base.shortV = 2; }   // older saves predate the 3/16 in per end default
+  if (saved.shortV === 3) { ['stackGapMax', 'stackShortMax'].forEach(k => { if (saved[k] != null) base[k] = saved[k]; }); base.shortV = 3; }   // older saves predate the 0.380 in gap / 0.190 in per end limits (Dec 2026)
   if (saved.punchV === 3) base.punchV = 3;
   // Dec 2026: the shop has two 1" pieces of the 30 deg narrow acute punch (one was listed before); add the second to saved setups once
   if (!saved.acute1x2) { const p = base.punches.find(x => x.id === 'acute30'); if (p && Array.isArray(p.segments) && p.segments.filter(x => Math.abs(x - 1) < 1e-6).length === 1) p.segments = p.segments.concat([1]).sort((a, b) => a - b); }
@@ -690,6 +690,7 @@ function stepHTML(st, label) {
   if (!ev.ok && (ev.userPStack || ev.userDStack) && !(ev.userPunch || ev.userDie || b.userFinger)) chips.unshift('<span class="chip bad">Blocked with the stack you picked for this bend. Press \u21ba to go back to the simulator\u2019s stack</span>');
   const mvs = gaugeMove(st), hitP = gaugeStillHits(st), xr = gaugeXR(st), x0 = xr.x;
   if (Math.abs(xr.dx) > 0.0127) chips.push(`<span class="chip warn">X is ${inch(Math.abs(xr.dx), 3)} ${xr.dx > 0 ? 'farther from' : 'closer to'} the die than the simulator's ${inch(xr.ax, 3)}: the bend line moves the same amount, so this flange comes out ${inch(Math.abs(xr.dx), 3)} ${xr.dx > 0 ? 'longer' : 'shorter'} than drawn</span>`);
+  if (b.fingerPos !== 'toe' && xr.x - (S.cfg.machine.rOffset || 0) < ev.die.width / 2) chips.push(`<span class="chip bad">With the upper edge, X must be at least ${inch(ev.die.width / 2)} (half the width of the ${ev.die.name.replace(/\s+Die\b/, '')} die): at ${inch(xr.x)} the lower finger sits over the die and hits it. Use the lower edge for this bend</span>`);
   if (Math.abs(xr.dr) > 0.0127) chips.push(`<span class="chip warn">R differs from the simulator's ${inch(xr.ar, 3)}: check that the sheet edge sits square against the ${b.fingerPos === 'toe' ? 'lower' : 'upper'} finger edge and the finger clears the die</span>`);
   if (st.gauge && !mvs.user) chips.push(`<span class="chip warn">Gauge moves back ${moveBefore(st) ? 'before the stroke' : 'during the bend'}: a flange bent earlier swings into the fingers</span>`);
   if (hitP >= 0) chips.push(`<span class="chip bad">With this gauge move the part hits the fingers at about ${Math.round(hitP * 100)}% of the bend. Move farther or faster (simulator: ${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)</span>`);
@@ -797,6 +798,7 @@ function renderSetup() {
     <div class="row"><label>X travel (in)</label>${numIn('rmax', +(c.machine.rMax / IN).toFixed(2), 0.1)}</div>
     <div class="row"><label>Gauge reading offset (in)</label>${numIn('roff', +((c.machine.rOffset || 0) / IN).toFixed(3), 0.001)}</div>
     <div class="row"><label>Punch clamp handles point</label><select id="hdl"><option value="up" ${c.machine.handlesDown ? '' : 'selected'}>Up (as in the CAD)</option><option value="down" ${c.machine.handlesDown ? 'selected' : ''}>Down</option></select></div>
+    <div class="row"><label>Lower finger gap above the die top, when over the die (in)</label>${numIn('flift', +((c.machine.fingerLift != null ? c.machine.fingerLift : 0.254) / IN).toFixed(3), 0.005)}</div>
     <div class="row"><label>Finger to die clearance (in)</label>${numIn('fdg', +((c.machine.fingerDieGap != null ? c.machine.fingerDieGap : 0) / IN).toFixed(3), 0.005)}</div>
     <div class="row"><label>Bend time, punch touching the sheet to full bend (s)</label>${numIn('bsec', bendSec(), 0.1)}</div>
     <div class="row"><label>Gauge retract safety margin (in)</label>${numIn('gmar', +((c.machine.gaugeMargin != null ? c.machine.gaugeMargin : 6.35) / IN).toFixed(3), 0.01)}</div>
@@ -804,11 +806,11 @@ function renderSetup() {
     <div class="row"><label>Finger width (in)</label>${numIn('fwid', +(c.machine.fingerWidth / IN).toFixed(3), 0.01)}</div>
     <p class="hint">Gauge offset: the displayed R is the distance from the die centerline to the finger face plus this offset. Set it so the readout matches your BendControl datum.</p></div>
    <div><h3>Tool stacks</h3>
-    <div class="row"><label>Largest gap between pieces (in)</label><input id="sgap" type="number" step="0.0625" min="0" value="${c.stackGapMax != null ? c.stackGapMax : 0.25}"></div>
-    <div class="row"><label>Stack may be short of the bend by (in, total)</label><input id="sshort" type="number" step="0.0625" min="0" value="${c.stackShortMax != null ? c.stackShortMax : 0.375}"></div>
+    <div class="row"><label>Largest gap between punch or die pieces (in)</label><input id="sgap" type="number" step="0.005" min="0" value="${c.stackGapMax != null ? c.stackGapMax : 0.38}"></div>
+    <div class="row"><label>Bend may stick out past the tools, each end (in)</label><input id="sshort" type="number" step="0.005" min="0" value="${+((c.stackShortMax != null ? c.stackShortMax : 0.38) / 2).toFixed(4)}"></div>
     <div class="row"><label>What if we also had ${c.plannedSegments.join(', ')}" pieces of every tool?</label><input id="planned" type="checkbox" ${c.usePlanned ? 'checked' : ''} style="width:auto;justify-self:start"></div>
     <div class="row"><label>Gooseneck relief faces</label><select id="grel"><option value="auto"${c.gooseRelief !== 'front' && c.gooseRelief !== 'back' ? ' selected' : ''}>either way: whichever keeps folded flanges off the back gauge</option><option value="front"${c.gooseRelief === 'front' ? ' selected' : ''}>always the operator (front)</option><option value="back"${c.gooseRelief === 'back' ? ' selected' : ''}>always the back gauge</option></select></div>
-    <p class="hint">Each bend uses the fewest pieces that cover it, from the pieces both the punch and the die have on hand (tool library below).</p></div>
+    <p class="hint">Each bend uses the fewest pieces that cover it, from the pieces both the punch and the die have on hand (tool library below). Until the 1.25, 1.5 and 1.75" pieces arrive: gap 0.380", stick out 0.190" each end. After that: 0.250" and 0.125".</p></div>
    <div id="invBox"></div>
    <div class="acts"><button class="btn primary" id="apply">Apply</button><button class="btn" id="reset">Reset to defaults</button><button class="btn" id="exp">Show settings text</button><button class="btn" id="imp">Load settings text</button></div>
    <textarea id="expTxt" hidden rows="8" style="width:100%;font:12px var(--f-mono);background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px"></textarea>
@@ -818,8 +820,8 @@ function renderSetup() {
   const g = id => parseFloat($(id).value);
   $('apply').onclick = () => {
     c.materials.forEach((m, i) => { m.radius = g('mr' + i) * IN; m.k = g('mk' + i); m.die = $('md' + i).value; m.springback = g('ms' + i) || 0; });
-    c.uts = g('uts'); c.machine.bendSec = g('bsec') > 0 ? g('bsec') : 2; c.machine.tonLimit = g('tl'); c.machine.rMax = g('rmax') * IN; c.machine.rOffset = (g('roff') || 0) * IN; c.machine.fingerWidth = g('fwid') * IN; c.machine.fingerDieGap = Math.max(0, g('fdg') || 0) * IN; c.machine.handlesDown = $('hdl').value === 'down'; c.machine.gaugeMargin = Math.max(0, g('gmar')) * IN; c.machine.tableHalf = Math.max(0.2, g('thalf')) * IN;
-    c.usePlanned = $('planned').checked; c.plannedV3 = true; c.stackGapMax = Math.max(0, parseFloat($('sgap').value) || 0); c.stackShortMax = Math.max(0, parseFloat($('sshort').value) || 0); c.shortV = 2; c.punchV = 3; c.machV = 2; c.dieV = 3;
+    c.uts = g('uts'); c.machine.bendSec = g('bsec') > 0 ? g('bsec') : 2; c.machine.tonLimit = g('tl'); c.machine.rMax = g('rmax') * IN; c.machine.rOffset = (g('roff') || 0) * IN; c.machine.fingerWidth = g('fwid') * IN; c.machine.fingerDieGap = Math.max(0, g('fdg') || 0) * IN; c.machine.fingerLift = Math.max(0, g('flift') || 0) * IN; c.machine.handlesDown = $('hdl').value === 'down'; c.machine.gaugeMargin = Math.max(0, g('gmar')) * IN; c.machine.tableHalf = Math.max(0.2, g('thalf')) * IN;
+    c.usePlanned = $('planned').checked; c.plannedV3 = true; c.stackGapMax = Math.max(0, parseFloat($('sgap').value) || 0); c.stackShortMax = 2 * Math.max(0, parseFloat($('sshort').value) || 0); c.shortV = 3; c.punchV = 3; c.machV = 2; c.dieV = 3;
     c.gooseRelief = $('grel').value;
     saveCfg(); toolsKey = ''; if (S.model) recompute(false); S.dirty = true;
   };
