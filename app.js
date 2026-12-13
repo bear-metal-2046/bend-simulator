@@ -23,7 +23,7 @@ function mergeCfg(base, saved) {
   if (saved.libUpdated) { base.libUpdated = saved.libUpdated; base.libSource = saved.libSource; }
   // every tool shows its pieces: tools saved before the library existed get the starting set (or the old shared list)
   { const d = SM.defaultConfig(); [['punches', d.punches], ['dies', d.dies]].forEach(([k, def]) => base[k].forEach(t => { if (!t.segments || !t.segments.length) { const o = def.find(x => x.id === t.id); t.segments = ((o && o.segments) || base.segments || []).slice(); } })); }   // punches saved before the measured profile are dropped
-  for (const k of ['uts', 'forcePunch', 'forceDie']) if (saved[k] !== undefined) base[k] = saved[k];
+  for (const k of ['uts']) if (saved[k] !== undefined) base[k] = saved[k];
   if (saved.usePlanned !== undefined && saved.plannedV3) base.usePlanned = saved.usePlanned;   // planned 1.25/1.5/1.75 in sizes are on back order: off until switched on again   // older saves predate the planned-sizes default
   if (saved.shortV === 2) { ['stackGapMax', 'stackShortMax'].forEach(k => { if (saved[k] != null) base[k] = saved[k]; }); base.shortV = 2; }   // older saves predate the 3/16 in per end default
   if (saved.punchV === 3) base.punchV = 3;
@@ -40,7 +40,7 @@ function loadCfg() { let s = null; try { s = JSON.parse(localStorage.getItem('ti
 function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S.cfg)); } catch (e) {} }
 
 let drawingTab = null;
-const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, gaugeMode: 'fixed', cam: '3d', name: '', geo: null, mesh: null };
+const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null };
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -205,6 +205,19 @@ function savedOrder(n) {
   const pr = PROVEN_ORDERS[partKey(S.name)]; if (pr && pr.n === n) return { order: pr.order, src: 'proven' };
   return { order: null, src: null };
 }
+/* Punch, die and back gauge edge picked for single bends on the Steps tab, saved per part name in this browser:
+ * { part: { n: number of bends, tools: { bend group id: { punch, die, finger: 'riser' (upper) | 'toe' (lower) } } } } */
+function readTools() { try { return JSON.parse(localStorage.getItem('bmBendTools') || '{}') || {}; } catch (e) { return {}; } }
+function bendTools(n) { const r = readTools()[partKey(S.name)]; return r && r.n === n && r.tools ? r.tools : {}; }
+function setBendTool(gid, key, val) {
+  const all = readTools(), k = partKey(S.name), n = S.model.groups.length, rec = all[k] && all[k].n === n ? all[k] : { n, tools: {} };
+  const t = Object.assign({}, rec.tools[gid]); if (val) t[key] = val; else delete t[key];
+  if (Object.keys(t).length) rec.tools[gid] = t; else delete rec.tools[gid];
+  // a choice on one bend keeps the bend order as it is on screen, so the cards do not jump around (an order set with the arrows still wins)
+  if (!rec.order && S.plan && Array.isArray(S.plan.order) && S.plan.order.length === n) rec.order = S.plan.order.slice();
+  if (Object.keys(rec.tools).length) all[k] = rec; else delete all[k];
+  try { localStorage.setItem('bmBendTools', JSON.stringify(all)); } catch (e) {}
+}
 /* The machine is programmed with the included angle between the two legs: flat sheet = 180 degrees, a right-angle flange = 90, a 45 degree bend = 135 */
 const mang = d => 180 - d;
 function recompute(fresh) {
@@ -212,20 +225,24 @@ function recompute(fresh) {
   const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
   SM.buildKinematics(m, mat.k);
   const so = savedOrder(m.groups.length); S.orderSrc = so.src;
-  S.plan = SM.planSequence(m, S.cfg, null, so.order);
+  if (!so.order) { const r = readTools()[partKey(S.name)]; if (r && r.n === m.groups.length && Array.isArray(r.order) && r.order.length === r.n) so.order = r.order; }
+  S.cfg.forcePunch = S.cfg.forceDie = null;
+  const cfgP = Object.assign({}, S.cfg, { bendTools: bendTools(m.groups.length) });
+  S.plan = SM.planSequence(m, cfgP, null, so.order);
   // blocked with today's tooling: would the back-ordered sizes fix it? (tells designers whether it is the part or the tools)
   S.plannedFix = false;
   S.plannedLens = [];
-  if (!S.plan.feasible && !S.cfg.usePlanned && S.cfg.plannedSegments && S.cfg.plannedSegments.length) { try { const pp = SM.planSequence(m, Object.assign({}, S.cfg, { usePlanned: true }), null, so.order); S.plannedFix = pp.feasible;
+  if (!S.plan.feasible && !S.cfg.usePlanned && S.cfg.plannedSegments && S.cfg.plannedSegments.length) { try { const pp = SM.planSequence(m, Object.assign({}, cfgP, { usePlanned: true }), null, so.order); S.plannedFix = pp.feasible;
     if (pp.feasible) { const own = new Set(S.cfg.dies.concat(S.cfg.punches).flatMap(t => (t.segments || S.cfg.segments)).map(x => (+x).toFixed(2))); S.plannedLens = [...new Set(pp.steps.flatMap(st => [].concat((st.eval.stack && st.eval.stack.parts) || [], (st.eval.dieStack && st.eval.dieStack.parts) || [])).map(x => (+x).toFixed(2)).filter(x => !own.has(x)))].map(Number).sort((a, b) => a - b); } } catch (e) {} }
   S.flat = SM.flatInfo(m);
   S.steps = S.plan.steps.map((st, i) => {
     const g = m.groups[st.group], ev = st.eval, b = ev.best, prev = i ? m.groups[S.plan.steps[i - 1].group] : null;
     return { i, gid: st.group, g, gauge: st.gauge || null, angle: g.theta * R2D, ev, b, formedBefore: st.formedBefore, toolChange: !!st.toolChange, changePunch: !!st.changePunch, changeDie: !!st.changeDie, changeWhy: st.changeWhy || null, reuseStack: !!ev.forcedStack, flipPart: !!prev && prev.dir !== g.dir, rotate: !!prev && Math.abs(SM.math.dot(prev.axis, g.axis)) < 0.999 };
   });
+  edgeDists();
   if (fresh) { S.tt = 0; setHead(0); S.stepIdx = 0; S.playing = false; setupDisplay(); }
   S.stepIdx = clamp(S.stepIdx, 0, S.steps.length - 1);
-  renderSteps(); renderBends(); renderSetup(); applyAll(); updateBar();
+  renderSteps(); renderSetup(); applyAll(); updateBar();
   if (drawingTab) drawingTab.invalidate();
 }
 function buildGeometry() {
@@ -362,25 +379,52 @@ function applyBrake() {
   updateGauge();
 }
 /* Back gauge: where the X axis (front-back, from the die centre) is right now (retract recommendation applied or not) and whether the part is in the fingers */
-function gaugeDY(st, p) {
-  const g = st.gauge; if (!g || S.gaugeMode !== 'retract') return 0;
-  if (g.pFirst <= 0) return g.delta;
-  const span = Math.max(0.05, g.pFirst - g.pStart), u = clamp((p - g.pStart) / span, 0, 1);
-  return g.delta * ease(u);
+// Back gauge move during the stroke (BendCut retract): distance and speed, per step. The move starts when the punch pinches the sheet
+// (start of the bend) and runs at the set speed. Default: what the plan needs when a flange formed earlier swings into the fingers, else 0.
+const bendSec = () => S.cfg.machine.bendSec > 0 ? S.cfg.machine.bendSec : 2;   // punch touching the sheet to full bend, seconds
+function autoSpeed(g) {   // in/min: fast enough to stay ahead of the part at every point of the stroke, with 25% to spare
+  if (!g || !g.needAt) return 0; let v = 0; const N = g.needAt.length;
+  g.needAt.forEach((d, k) => { const pk = k / (N - 1); if (d > 0 && pk > 0) v = Math.max(v, d / IN / (pk * bendSec())); });
+  return v ? Math.max(5, Math.ceil(v * 60 * 1.25 / 5) * 5) : 0;   // in/s -> in/min, rounded up to 5 in/min
 }
+function gaugeMove(st) {
+  const g = st.gauge, u = (bendTools(S.model.groups.length)[st.gid] || {}).move;
+  const auto = { d: g ? Math.ceil(g.delta / IN * 100) / 100 : 0, v: g ? (g.pFirst <= 0 ? 0 : autoSpeed(g)) : 0 };
+  const uv = u ? (u.vm != null ? u.vm : u.v != null ? u.v * 60 : null) : null;   // older saves kept in/s
+  if (u && (u.d != null || uv != null)) return { d: u.d != null ? u.d : auto.d, v: uv != null ? uv : auto.v, user: true, auto };
+  return Object.assign({ user: false, auto }, auto);
+}
+// Back gauge X and R for a step (mm, as BendCut reads them): the simulator's setting, or the operator's own typed on the step card
+function gaugeXR(st) {
+  const b = st.b, ax = gaugeRead(b) + (S.cfg.machine.rOffset || 0), ar = gaugeHeight(b), u = bendTools(S.model.groups.length)[st.gid] || {};
+  const x = u.gx != null ? u.gx * IN : ax, r = u.gr != null ? u.gr * IN : ar;
+  return { x, r, ax, ar, dx: x - ax, dr: r - ar, user: u.gx != null || u.gr != null };
+}
+// before the stroke when the formed flange already sits in the fingers' path; otherwise from the pinch point at the set speed
+const moveBefore = st => !!(st.gauge && st.gauge.pFirst <= 0);
+function gaugeDY(st, p) {
+  const mv = gaugeMove(st); if (!(mv.d > 0)) return 0;
+  if (moveBefore(st)) return mv.d * IN;
+  if (!(mv.v > 0)) return 0;
+  return Math.min(mv.d, mv.v / 60 * Math.max(0, p) * bendSec()) * IN;
+}
+// the part runs into the fingers at this point of the stroke with the step's gauge move
+function gaugeHitAt(st, p) {
+  const g = st.gauge; if (!g || !g.hitAt) return false; const N = g.hitAt.length, k = clamp(Math.round(p * (N - 1)), 0, N - 1);
+  if (!g.hitAt[k]) return false; const need = g.needAt ? g.needAt[k] : g.delta; return gaugeDY(st, k / (N - 1)) + gaugeXR(st).dx + 0.05 < need;
+}
+function gaugeStillHits(st) { const g = st.gauge; if (!g || !g.hitAt) return -1; for (let k = 0; k < g.hitAt.length; k++) if (gaugeHitAt(st, k / (g.hitAt.length - 1))) return k / (g.hitAt.length - 1); return -1; }
 function updateGauge() {
-  const st = S.steps[S.stepIdx], g = st.gauge, al = $('gAlert'), seg = $('gSeg'), R = st.b.R, dy = gaugeDY(st, S.p);
-  seg.hidden = !g; $('gFixed').setAttribute('aria-pressed', S.gaugeMode === 'fixed'); $('gRetract').setAttribute('aria-pressed', S.gaugeMode === 'retract');
-  if (gaugeGroup) gaugeGroup.position.y = dy;
+  const st = S.steps[S.stepIdx], al = $('gAlert'), R = st.b.R, xr = gaugeXR(st), dy = gaugeDY(st, S.p) + xr.dx, mv = gaugeMove(st);
+  if (gaugeGroup) { gaugeGroup.position.y = dy; gaugeGroup.position.z = xr.dr; }
   if (S.dimLine) S.dimLine.scale.y = Math.max(0.001, R + dy);
-  const hit = !!g && S.gaugeMode === 'fixed' && g.hitAt[clamp(Math.round(S.p * (g.hitAt.length - 1)), 0, g.hitAt.length - 1)];
+  const hit = gaugeHitAt(st, S.p);
   (S.fingerMats || []).forEach(mt => mt.color.set(hit ? 0xe5484d : 0xc7ccd1));
-  if (!g) { al.hidden = true; return; }
+  if (!(mv.d > 0) && !hit) { al.hidden = true; return; }
   al.hidden = false;
-  const off = S.cfg.machine.rOffset || 0;
-  if (S.gaugeMode === 'retract') { al.className = 'galert good'; al.textContent = gaugeAdvice(st, true); }
-  else if (hit) { al.className = 'galert bad'; al.textContent = 'The part is hitting the back gauge fingers here. Retract the gauge (try "Gauge retracts").'; }
-  else { al.className = 'galert warn'; al.textContent = g.pFirst <= 0 ? 'The formed flange is already in the fingers\u2019 path. Keep the gauge retracted for this bend.' : `The part will hit the fingers at about ${Math.round(g.pFirst * 100)}% of the bend. Retract the gauge before then.`; }
+  const x0 = xr.x;
+  if (hit) { al.className = 'galert bad'; al.textContent = 'The part is hitting the back gauge fingers here. Set a longer or faster gauge move for this step.'; }
+  else { al.className = 'galert good'; al.textContent = `Gauge moves back X ${inch(x0)} → ${inch(x0 + mv.d * IN)} ${moveBefore(st) ? 'before the stroke' : 'at ' + mv.v + ' in/min from the start of the bend'}.`; }
 }
 // how many punch and die segments the operator handles over the whole part (first setup plus every change)
 // a gap as a shop fraction (nearest 1/16 in)
@@ -399,15 +443,6 @@ const FOOT = () => S.cfg.machine.fingerFoot || 25.4;
 const gaugeHeight = b => b.fingerZ != null ? b.fingerZ : (b.fingerPos === 'toe' ? S.model.t : 0);
 const gaugeRead = b => b.R - (b.fingerPos === 'toe' ? 0 : FOOT());   // BendControl references the lower (extended) edge; the upper edge sits 1.000 in behind it
 const fingerLabel = b => b.fingerPos === 'toe' ? 'Bottom position: the sheet touches the lower (extended) edge' : 'Top position: the sheet touches the upper edge, 1.000" behind the lower edge';
-function gaugeAdvice(st, short) {
-  const g = st.gauge, off = S.cfg.machine.rOffset || 0; if (!g) return '';
-  const rb = st.b.fingerPos === 'toe' ? 0 : FOOT(), r0 = inch(g.R0 - rb + off), r1 = inch(g.R1 - rb + off), d = inch(g.delta);
-  const when = g.pFirst <= 0 ? 'Before the stroke starts' : `At ${Math.round(g.pStart * 100)}% of the bend (${mang(g.angleStart).toFixed(0)}\u00b0)`;
-  const warn = g.exceeds ? ` That is past your X travel of ${inch(S.cfg.machine.rMax)}, so this bend needs a different order or a shorter flange.` : '';
-  const alt = g.alt && !g.alt.clear ? ` The other finger position needs +${inch(g.alt.delta)}.` : '';
-  if (short) return `${when}, the gauge moves X ${r0} \u2192 ${r1} (+${d}), clear of the formed flange.${warn}`;
-  return `${when}, program the back gauge to retract: X ${r0} \u2192 ${r1} (+${d}). A flange formed earlier swings into the fingers otherwise (up to ${inch(g.depth)} deep).${alt}${warn}`;
-}
 // reminder for the operator: where the part sits along the tooling for this bend
 // a rough size for people at the brake: nearest 1/8 in, as a fraction
 function approxIn(mm) {
@@ -428,7 +463,7 @@ function updateShiftNote() {
 }
 function applyAll() {
   if (!S.model) return;
-  if (S.view === 'part') { S.hitV = null; applyPart(); $('gSeg').hidden = true; $('gAlert').hidden = true; if ($('cAlert')) $('cAlert').hidden = true; } else { buildTools(); applyBrake(); }
+  if (S.view === 'part') { S.hitV = null; applyPart(); $('gAlert').hidden = true; if ($('cAlert')) $('cAlert').hidden = true; } else { buildTools(); applyBrake(); }
   updateShiftNote();
   const g = S.geo.attributes; g.position.needsUpdate = g.normal.needsUpdate = g.color.needsUpdate = true;
   placeSideTags(); updateReadout(); markSteps(); S.dirty = true;
@@ -555,7 +590,7 @@ function updateReadout() {
     el.innerHTML = rd('Flat blank', `${inch(f.width, 2)} \u00d7 ${inch(f.height, 2)}`) + rd('Sheet', `${mat.name} 5052`) + rd('Bends formed', `${done} / ${m.groups.length}`) + (S.model.warnings.length ? rd('Notes', S.model.warnings.length + ' \u2014 see Bends tab') : '');
   } else {
     const st = S.steps[S.stepIdx], b = st.b, off = S.cfg.machine.rOffset || 0;
-    el.innerHTML = rd('Gauge X (lower edge)', inch(gaugeRead(b) + off + gaugeDY(st, S.p)), true) + rd('Gauge R (height)', inch(gaugeHeight(b))) + rd('Finger', b.fingerPos === 'toe' ? 'Bottom (lower edge)' : 'Top (upper edge)') + rd('Punch', b.punch.name.split(' ').slice(0, 3).join(' ')) + rd('Die', st.ev.die ? st.ev.die.name.replace(/^Acute Die /, 'Acute ') : '\u2014') + rd('Punch stack', st.ev.stack ? shortStack(st.ev.stack) : '\u2014') + rd('Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : '\u2014') + rd('Bend angle', `${mang(st.angle).toFixed(0)}\u00b0 \u00b7 ${mang(S.p * st.angle).toFixed(0)}\u00b0 now`);
+    el.innerHTML = rd('Gauge X (lower edge)', inch(gaugeXR(st).x + gaugeDY(st, S.p)), true) + rd('Gauge R (height)', inch(gaugeXR(st).r)) + rd('Finger', b.fingerPos === 'toe' ? 'Bottom (lower edge)' : 'Top (upper edge)') + rd('Punch', b.punch.name.split(' ').slice(0, 3).join(' ')) + rd('Die', st.ev.die ? st.ev.die.name.replace(/^Acute Die /, 'Acute ') : '\u2014') + rd('Punch stack', st.ev.stack ? shortStack(st.ev.stack) : '\u2014') + rd('Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : '\u2014') + rd('Bend angle', `${mang(st.angle).toFixed(0)}\u00b0 \u00b7 ${mang(S.p * st.angle).toFixed(0)}\u00b0 now`);
   }
 }
 function updateBar() {
@@ -599,6 +634,15 @@ function tick(t) {
     if (Look.real && Look.composer) Look.composer.render(); else renderer.render(scene, camera); }
 }
 
+/* Bend line to the edge the back gauge touches, the same number the drawing dimensions (flat part, mm) */
+function edgeDists() {
+  S.edgeDist = {}; const m = S.model;
+  try {
+    const gaugeR = {}; S.steps.forEach(st => { const R = st.ev && st.ev.ok && st.ev.best && st.ev.best.R; if (R > 0) m.edges.forEach(e => { if (e.group === st.gid) gaugeR[e.i] = R; }); });
+    const data = window.Drawing.flatData(SM, m, { gaugeR });
+    data.bends.forEach(b => { const e = m.edges[b.i], gid = e && e.group; if (gid == null || S.edgeDist[gid] != null) return; const d = b.gaugeFar != null ? b.gaugeFar : b.edgeDist; if (d > 0) S.edgeDist[gid] = d; });
+  } catch (e) { /* the card falls back to the gauge distance */ }
+}
 /* ---------------- steps panel ---------------- */
 function stepHTML(st, label) {
   const b = st.b, off = S.cfg.machine.rOffset || 0, ev = st.ev, chips = [];
@@ -608,10 +652,10 @@ function stepHTML(st, label) {
   if (st.ev.dieFallback) chips.push(`<span class="chip warn">Uses the ${st.ev.dieFallback.to.name} instead of the usual ${st.ev.dieFallback.from ? st.ev.dieFallback.from.name : 'die'}: nothing else clears. A different V changes the inside radius and the flange lengths, so make a test bend first</span>`);
   if (S.plan.unifiedPunch && b.punch.id === S.plan.unifiedPunch) {}
   else if (b.punch.fallback) chips.push(`<span class="chip warn">${b.punch.name}: none of the punches normally used can make this bend, so the simulator tried the rest of your library</span>`);
-  else if (!b.punch.primary) { if (!S.cfg.forcePunch) chips.push(`<span class="chip warn">${b.punch.name} needed</span>`); }
+  else if (!b.punch.primary) { if (!ev.userPunch) chips.push(`<span class="chip warn">${b.punch.name} needed</span>`); }
   if (b.punch.throat) chips.push(`<span class="chip">Gooseneck relief faces ${b.punch.reliefBack ? 'the back gauge' : 'you (front)'}</span>`);
   if (b.foldedContact) chips.push('<span class="chip warn">The back gauge touches a flange bent earlier: check this flange length after the bend</span>');
-  { const gr = S.model.groups[st.gid] ? S.model.groups[st.gid].r : 0; if (!b.punch.heavy && gr >= 2.5 && !S.cfg.forcePunch && !S.plan.unifiedPunch && !b.punch.fallback) chips.push(`<span class="chip warn">The heavy duty punch cannot make this bend and no gooseneck has a ${inch(gr)} tip: the ${b.punch.name} is used${b.punch.heavyAlt ? ' (closest fit)' : ' because the 88\u00b0 gooseneck cannot clear either'}, so the inside radius may come out slightly tighter than drawn</span>`); }
+  { const gr = S.model.groups[st.gid] ? S.model.groups[st.gid].r : 0; if (!b.punch.heavy && gr >= 2.5 && !ev.userPunch && !S.plan.unifiedPunch && !b.punch.fallback) chips.push(`<span class="chip warn">The heavy duty punch cannot make this bend and no gooseneck has a ${inch(gr)} tip: the ${b.punch.name} is used${b.punch.heavyAlt ? ' (closest fit)' : ' because the 88\u00b0 gooseneck cannot clear either'}, so the inside radius may come out slightly tighter than drawn</span>`); }
   b.soft.forEach(s => chips.push(`<span class="chip warn">${s}</span>`)); b.reasons.forEach(s => chips.push(`<span class="chip bad">${s}</span>`));
   { const own = new Set(SM.poolFor(Object.assign({}, S.cfg, { usePlanned: false }), st.ev.die).concat(SM.poolFor(Object.assign({}, S.cfg, { usePlanned: false }), b.punch)).map(x => +(+x).toFixed(2))), pl = [...new Set(((st.ev.stack && (st.ev.stack.split ? [].concat(...st.ev.stack.split) : st.ev.stack.parts)) || []).map(x => +(+x).toFixed(2)).filter(x => !own.has(x)))];
     if (pl.length) chips.push('<span class="chip flip">Needs the planned ' + pl.map(x => x + '"').join(', ') + ' tooling</span>'); }
@@ -619,46 +663,90 @@ function stepHTML(st, label) {
   if (st.toolChange) chips.push('<span class="chip warn">' + (st.changePunch && !st.changeDie ? 'Punch change only (die stays)' : !st.changePunch && st.changeDie ? 'Die change only (punch stays)' : 'Punch and die change') + ' before this bend' + (st.changeWhy ? ': the ' + st.changeWhy.stack.reduce((x, y) => x + y, 0).toFixed(2).replace(/\.?0+$/, '') + '&quot; stack from the last bend ' + (/beside this bend/.test(st.changeWhy.reason) ? 'would press on the part beside this bend' : 'does not fit here (' + st.changeWhy.reason.replace(/^a part of the sheet hits /, 'the part hits ') + ')') : '') + '</span>');
   if (b.handleDownWarn && !S.cfg.machine.handlesDown) chips.push('<span class="chip warn">Keep the punch clamp handles turned up: turned down they would hit the part</span>');
   if (b.angledContact) chips.push('<span class="chip warn">The gauge touches a sloped flange: the length can be off, so measure it after this bend</span>');
-  const dep = b.depth ? `${inch(-b.depth)} below die shoulders` : '\u2014';
-  return `<button class="step" data-i="${st.i}" aria-current="false">
-    <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0</span><span class="sub">${ev.length ? inch(ev.length, 2) + ' long' : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
+  if (b.fingerMiss) chips.push(`<span class="chip warn">The ${b.fingerMiss === 'toe' ? 'lower' : 'upper'} finger edge cannot be used for this bend (${b.fingerMiss === 'toe' ? 'the sheet does not reach it clear of the tools' : 'the flange is too short to reach it clear of the die'}), so the ${b.fingerPos === 'toe' ? 'lower' : 'upper'} edge is used</span>`);
+  if (!ev.ok && (ev.userPunch || ev.userDie || b.userFinger)) chips.unshift('<span class="chip bad">Blocked with the tools you picked for this bend. Press \u21ba to go back to the simulator\u2019s choice</span>');
+  const bt = bendTools(S.model.groups.length)[st.gid] || {};
+  // each list shows the setting in use (the simulator's, or the operator's own); a ↺ beside an own choice goes back to the simulator's
+  const sel = (key, opts, cur, label, user) => `<select class="bsel" data-g="${st.gid}" data-k="${key}" aria-label="${label} for bend ${st.gid + 1}">${opts.map(([v, t]) => `<option value="${v}"${(cur || '') === v ? ' selected' : ''}>${t}</option>`).join('')}</select>${user ? ` <span class="mv bselr" role="button" tabindex="0" data-g="${st.gid}" data-k="${key}" title="Back to the simulator's choice" aria-label="Reset ${label.toLowerCase()} for bend ${st.gid + 1}">\u21ba</span>` : ''}`;
+  const short = n => String(n).replace(/\s+(Punch|Die)\b/i, '');
+  const pSel = sel('punch', S.cfg.punches.map(p => [p.id, short(p.name)]), bt.punch || b.punch.id, 'Punch', !!bt.punch);
+  const dSel = sel('die', S.cfg.dies.map(d => [d.id, short(d.name)]), bt.die || ev.die.id, 'Die', !!bt.die);
+  const fSel = sel('finger', [['riser', 'Upper edge'], ['toe', 'Lower edge']], bt.finger || (b.fingerPos === 'toe' ? 'toe' : 'riser'), 'Gauge finger', !!bt.finger);
+  // punch and die stacks: the simulator's, or one the operator picks from the stacks the pieces on hand can make for this bend
+  const stKey = k => k ? k.parts.join('+') + '|' + (+(k.gap || 0)).toFixed(4) : '';
+  const stLbl = k => !k ? 'none fits' : k.split ? k.split.map(x => x.join('+') + '"').join(' | ') : k.parts.map(x => x + '"').join(' + ') + (k.parts.length > 1 ? ' = ' + (k.length / IN).toFixed(2) + '"' : '') + gapTxt(k);
+  const stSel = (key, tool, cur, user, label) => {
+    let L = []; try { L = ev.span ? SM.toolStacks(S.cfg, ev.span, SM.poolFor(S.cfg, tool)).slice(0, 10) : []; } catch (e) {}
+    if (cur && !cur.split && !L.some(k => stKey(k) === stKey(cur))) L.unshift(cur);
+    S.stackOpts = S.stackOpts || {}; S.stackOpts[st.gid + key] = L;
+    if (cur && cur.split && !L.length) return stLbl(cur);   // separate blocks: shown, not picked
+    if (cur && cur.split) return sel(key, [['split', stLbl(cur)]].concat(L.map((k, n) => [String(n), stLbl(k)])), 'split', label, user);
+    const opts = L.map((k, n) => [String(n), stLbl(k)]);
+    const curV = cur ? String(L.findIndex(k => stKey(k) === stKey(cur))) : '';
+    return sel(key, opts, curV, label, user);
+  };
+  const psSel = stSel('pstack', b.punch, ev.stack, !!ev.userPStack, 'Punch stack');
+  const dsSel = stSel('dstack', ev.die, ev.dieStack || ev.stack, !!ev.userDStack, 'Die stack');
+  if (!ev.ok && (ev.userPStack || ev.userDStack) && !(ev.userPunch || ev.userDie || b.userFinger)) chips.unshift('<span class="chip bad">Blocked with the stack you picked for this bend. Press \u21ba to go back to the simulator\u2019s stack</span>');
+  const mvs = gaugeMove(st), hitP = gaugeStillHits(st), xr = gaugeXR(st), x0 = xr.x;
+  if (Math.abs(xr.dx) > 0.0127) chips.push(`<span class="chip warn">X is ${inch(Math.abs(xr.dx), 3)} ${xr.dx > 0 ? 'farther from' : 'closer to'} the die than the simulator's ${inch(xr.ax, 3)}: the bend line moves the same amount, so this flange comes out ${inch(Math.abs(xr.dx), 3)} ${xr.dx > 0 ? 'longer' : 'shorter'} than drawn</span>`);
+  if (Math.abs(xr.dr) > 0.0127) chips.push(`<span class="chip warn">R differs from the simulator's ${inch(xr.ar, 3)}: check that the sheet edge sits square against the ${b.fingerPos === 'toe' ? 'lower' : 'upper'} finger edge and the finger clears the die</span>`);
+  if (st.gauge && !mvs.user) chips.push(`<span class="chip warn">Gauge moves back ${moveBefore(st) ? 'before the stroke' : 'during the bend'}: a flange bent earlier swings into the fingers</span>`);
+  if (hitP >= 0) chips.push(`<span class="chip bad">With this gauge move the part hits the fingers at about ${Math.round(hitP * 100)}% of the bend. Move farther or faster (simulator: ${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)</span>`);
+  if (mvs.d > 0 && x0 + mvs.d * IN > S.cfg.machine.rMax) chips.push(`<span class="chip bad">X ${inch(x0 + mvs.d * IN)} after the move is past the X travel of ${inch(S.cfg.machine.rMax)}</span>`);
+  const ed = S.edgeDist && S.edgeDist[st.gid] != null ? S.edgeDist[st.gid] : (ev.ok ? b.R : null);
+  return `<div class="step" role="button" tabindex="0" data-i="${st.i}" aria-current="false">
+    <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0${ed ? ` \u00b7 ${(Math.round(ed / IN * 1e4) / 1e4).toFixed(3)}" to edge` : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
     <dl class="kv">
-      <dt>Back gauge</dt><dd>X ${inch(gaugeRead(b) + off)} \u00b7 R ${inch(gaugeHeight(b))}${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>
-      ${st.gauge ? `<dt>Gauge retract</dt><dd><b>${gaugeAdvice(st, false)}</b></dd>` : ''}
+      <dt>Punch</dt><dd>${pSel}</dd>
+      <dt>Punch stack</dt><dd>${psSel}</dd>
+      <dt>Die</dt><dd>${dSel}</dd>
+      <dt>Die stack</dt><dd>${dsSel}</dd>
+      ${ev.length ? `<dt>Bend width</dt><dd>${(Math.round(ev.length / IN * 1e4) / 1e4).toFixed(2)}"</dd>` : ''}
+      <dt>Gauge finger</dt><dd>${fSel}</dd>
+      <dt>X</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gx" value="${(Math.round(xr.x / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge X, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dx) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gx" title="Back to the simulator's X ${(xr.ax / IN).toFixed(3)}&quot;" aria-label="Reset back gauge X">\u21ba</span>` : ''}${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>
+      <dt>R</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gr" value="${(Math.round(xr.r / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge R, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dr) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gr" title="Back to the simulator's R ${(xr.ar / IN).toFixed(3)}&quot;" aria-label="Reset back gauge R">\u21ba</span>` : ''}</dd>
+      <dt>Gauge move</dt><dd class="gmv"><label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="d" value="${mvs.d.toFixed(2)}" aria-label="Gauge move distance, inches, bend ${st.gid + 1}">"</label> at <label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="v" value="${mvs.v}" aria-label="Gauge move speed, inches per minute, bend ${st.gid + 1}"> in/min</label>${mvs.user ? ` <span class="mv gmr" role="button" tabindex="0" data-g="${st.gid}" title="Back to the simulator's setting (${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)" aria-label="Reset gauge move">\u21ba</span>` : ''}</dd>
       ${b.shift ? `<dt>Part position</dt><dd><b>Slide the part to the ${b.shift} end of the tooling</b> (by eye) so the flange already bent clears the die.</dd>` : ''}
       ${b.split ? `<dt>Tool blocks</dt><dd><b>${b.toolBlocks.length} separate blocks, one under each flange.</b> Leave the gap between them empty so the walls formed earlier stand clear of the tooling.</dd>` : ''}
-      <dt>Finger</dt><dd>${fingerLabel(b)}</dd>
-      <dt>Punch</dt><dd>${b.punch.name}</dd>
-      <dt>Die</dt><dd>${ev.die.name}</dd>
-      <dt>Punch stack</dt><dd>${stackText0(st.ev.stack)}</dd>
-      <dt>Die stack</dt><dd>${stackText0(st.ev.dieStack || st.ev.stack)}${st.ev.dieStack ? '' : ' (same as the punch)'}</dd>
-    </dl>${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}</button>`;
+    </dl>${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}</div>`;
 }
 function renderSteps() {
   const el = $('paneSteps'), m = S.model; if (!m) return;
   const order = S.unfold ? S.steps.slice().reverse() : S.steps;
   const mat = SM.matchMaterial(S.cfg, m.t, m), warn = [];
   if (SM.materialDelta(S.cfg, m.t) > 0.05) warn.push(`This part is ${inch(m.t, 4)} thick, which is not one of your three gauges. Settings for ${mat.name} are being used.`);
-  const tot = S.steps.reduce((a, s) => Math.max(a, s.ev.tons), 0);
-  const uniq = f => [...new Set(S.steps.map(f).filter(Boolean).map(n => n.replace(/\s+(Punch|Die)\b/i, '')))].join(' + ');
-  const autoP = S.cfg.forcePunch ? '' : uniq(x => x.ev && x.ev.best && x.ev.best.punch && x.ev.best.punch.name);
-  const autoD = S.cfg.forceDie ? '' : uniq(x => x.ev && x.ev.die && x.ev.die.name) || ((S.cfg.dies.find(d => d.id === mat.die) || {}).name || '');
-  const toolSel = `<div class="toolsel"><label>Punch<select id="fpun"><option value="">Auto${autoP ? ' (' + autoP + ')' : ''}</option>${S.cfg.punches.map(p => `<option value="${p.id}"${S.cfg.forcePunch === p.id ? ' selected' : ''}>${p.name}</option>`).join('')}</select></label>` +
-    `<label>Die<select id="fdie"><option value="">Auto${autoD ? ' (' + autoD + ')' : ''}</option>${S.cfg.dies.map(d => `<option value="${d.id}"${S.cfg.forceDie === d.id ? ' selected' : ''}>${d.name}</option>`).join('')}</select></label></div>`;
-  el.innerHTML = toolSel + (warn.length ? `<p class="note">${warn.join(' ')}</p>` : '') +
-    `<div class="sum"><div><b>File</b><span style="font-size:13px">${S.name}</span></div><div><b>Thickness</b><span>${inch(m.t, 4)}</span></div></div>` +
-    (S.plan.feasible ? '' : blockedNote()) +
-    (S.steps.some(x => x.gauge) ? `<p class="note">Back gauge: ${S.steps.filter(x => x.gauge).length} of ${S.steps.length} bends need the gauge to retract during the stroke because a flange formed earlier swings into the fingers (steps ${S.steps.filter(x => x.gauge).map(x => x.i + 1).join(', ')}). The brake view shows where.</p>` : '') +
+  el.innerHTML = (warn.length ? `<p class="note">${warn.join(' ')}</p>` : '') +
+    `<div class="sum"><div><b>File</b><span>${S.name}</span></div><div><b>Material</b><span>5052 Aluminum</span></div><div><b>Thickness</b><span>${inch(m.t, 4)}</span></div></div>` +
+    (S.plan.feasible ? '' : S.steps.filter(x => !x.ev.ok).every(x => x.ev.userPunch || x.ev.userDie || x.ev.userPStack || x.ev.userDStack) ? `<p class="note bad">Step ${S.steps.filter(x => !x.ev.ok).map(x => x.i + 1).join(', ')} cannot be bent with the tooling you picked. Press \u21ba on that step to go back to the simulator's choice, or pick another punch, die or stack.</p>` : blockedNote()) +
+    (S.steps.some(x => x.gauge) ? `<p class="note">Back gauge: ${S.steps.filter(x => x.gauge).length} of ${S.steps.length} bends need the gauge to move back during the bend because a flange formed earlier swings into the fingers (steps ${S.steps.filter(x => x.gauge).map(x => x.i + 1).join(', ')}). Each step has its gauge move set; change it there if needed.</p>` : '') +
     (S.unfold ? `<p class="hint">Unfolding order. Each step undoes the bend that was formed last.</p>`
       : S.orderSrc ? `<p class="note">${S.orderSrc === 'proven' ? 'Using the <b>shop-proven bend order</b> for this part (the order the team has run on the brake).' : 'Using <b>your bend order</b> for this part (saved in this browser).'} Tools and back gauge are planned for this order. <button class="linkbtn" id="ordReset">Use the simulator's suggested order</button></p>`
       : '') +
     order.map((st, k) => stepHTML(st, S.unfold ? k + 1 : st.i + 1)).join('');
-  const pickTool = () => { S.cfg.forcePunch = $('fpun').value || null; S.cfg.forceDie = $('fdie').value || null; saveCfg(); toolsKey = ''; recompute(false); S.dirty = true; };
-  $('fpun').onchange = pickTool; $('fdie').onchange = pickTool;
-  el.querySelectorAll('.step').forEach(b => b.addEventListener('click', () => selectStep(+b.dataset.i)));
+  el.querySelectorAll('.step').forEach(b => { b.addEventListener('click', ev => { if (!ev.target.closest('select')) selectStep(+b.dataset.i); });
+    b.addEventListener('keydown', ev => { if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === b) { ev.preventDefault(); selectStep(+b.dataset.i); } }); });
+  // gauge move typed for one step: only the simulation and the warnings change, the plan stays
+  el.querySelectorAll('.gmi').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation()); x.addEventListener('keydown', ev => ev.stopPropagation());
+    x.addEventListener('change', () => { const gid = +x.dataset.g, st = S.steps.find(q => q.gid === gid), cur = gaugeMove(st), v = Math.max(0, parseFloat(x.value) || 0);
+      const mv = { d: cur.d, vm: cur.v }; mv[x.dataset.k === 'v' ? 'vm' : 'd'] = v; setBendTool(gid, 'move', mv); renderSteps(); applyAll(); S.dirty = true; }); });
+  el.querySelectorAll('.gxr').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation()); x.addEventListener('keydown', ev => ev.stopPropagation());
+    x.addEventListener('change', () => { const v = parseFloat(x.value); setBendTool(+x.dataset.g, x.dataset.k, isFinite(v) ? Math.max(0, v) : null); renderSteps(); applyAll(); S.dirty = true; }); });
+  el.querySelectorAll('.gxrr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, x.dataset.k, null); renderSteps(); applyAll(); S.dirty = true; };
+    x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
+  el.querySelectorAll('.bselr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); const gid = +x.dataset.g; setBendTool(gid, x.dataset.k, null);
+      toolsKey = ''; recompute(false); const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); S.dirty = true; };
+    x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
+  el.querySelectorAll('.gmr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, 'move', null); renderSteps(); applyAll(); S.dirty = true; };
+    x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
+  // punch, die or finger edge picked for one bend: plan again with it (the other bends keep their automatic choice)
+  el.querySelectorAll('.bsel').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation());
+    x.addEventListener('change', () => { const gid = +x.dataset.g, i = S.steps.findIndex(q => q.gid === gid); const kk = x.dataset.k, L = S.stackOpts && S.stackOpts[gid + kk], val = /stack$/.test(kk) ? (x.value !== '' && L && L[+x.value] ? { parts: L[+x.value].parts, length: L[+x.value].length, gap: L[+x.value].gap || 0 } : null) : (x.value || null);
+      setBendTool(gid, kk, val);
+      toolsKey = ''; recompute(false); const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); else if (i >= 0) selectStep(i); S.dirty = true; }); });
   const moveStep = (i, d) => { const j = i + d; if (j < 0 || j >= S.steps.length) return; const ord = S.plan.order.slice(); [ord[i], ord[j]] = [ord[j], ord[i]];
     writeOrder({ n: ord.length, order: ord }); toolsKey = ''; S.stepIdx = j; recompute(false); selectStep(j); };
-  el.querySelectorAll('.mv').forEach(b => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); if (b.getAttribute('aria-disabled') !== 'true') moveStep(+b.dataset.i, +b.dataset.mv); };
+  el.querySelectorAll('.mv[data-mv]').forEach(b => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); if (b.getAttribute('aria-disabled') !== 'true') moveStep(+b.dataset.i, +b.dataset.mv); };
     b.addEventListener('click', go); b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   if ($('ordReset')) $('ordReset').onclick = () => { writeOrder(S.orderSrc === 'proven' ? { n: S.steps.length, off: true } : null); toolsKey = ''; recompute(false); };
   markSteps();
@@ -695,23 +783,6 @@ function selectStep(i) {
   applyAll(); updateBar();
 }
 
-/* ---------------- bends panel ---------------- */
-function renderBends() {
-  const m = S.model, el = $('paneBends'); if (!m) return;
-  const tab = SM.bendTable(m, S.cfg), mat = SM.matchMaterial(S.cfg, m.t, m), rows = [], warn = m.warnings.slice();
-  const stepOf = {}; S.steps.forEach(s => stepOf[s.gid] = s.i + 1);
-  tab.slice().sort((a, b) => stepOf[a.group] - stepOf[b.group]).forEach(b => {
-    const dr = Math.abs(b.radius - mat.radius), ok = dr < 0.12;
-    if (!ok) warn.push(`Bend ${b.group + 1}: the model has a ${inch(b.radius)} inside radius, your tested value for ${mat.name} is ${inch(mat.radius)}. The flat length will not match what the brake makes.`);
-    rows.push(`<tr><td>${stepOf[b.group]}</td><td>${mang(b.angle).toFixed(1)}\u00b0</td><td>${inch(b.radius)} ${ok ? '\u2713' : '\u26a0'}</td><td>${inch(b.length, 2)}</td><td>${inch(b.bendAllowance, 4)}</td><td>${inch(b.bendDeduction, 4)}</td></tr>`);
-  });
-  if (mat.field) warn.unshift('FIRST field element (GE file, 0.125&quot; sheet, 0.125&quot; inside radius): unfolded with a 0.125&quot; inside radius and K 0.43, and bent with the 35\u00b0 heavy duty punch, which makes about that radius.');
-  el.innerHTML = `<div class="sum"><div><b>K-factor</b><span>${mat.k}</span></div><div><b>${mat.field ? 'Inside R (field element)' : 'Tested inside R'}</b><span>${inch(mat.radius)}</span></div></div>` +
-    warn.map(w => `<p class="note">${w}</p>`).join('') +
-    `<div class="tw"><table><thead><tr><th>Step</th><th>Angle (machine)</th><th>Inside R</th><th>Length</th><th>BA</th><th>BD</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>
-    <p class="foot">Angles are the included angle between the two legs, the way you enter them on the brake: 180\u00b0 is flat, 90\u00b0 is a right-angle flange and 135\u00b0 is a 45\u00b0 bend. BA = (180\u00b0 \u2212 angle) \u00d7 (inside radius + K \u00d7 thickness). BD = 2 \u00d7 (inside radius + thickness) \u00d7 tan((180\u00b0 \u2212 angle) \u00f7 2) \u2212 BA. Blank size is the flat pattern this model unrolls to using your K-factor.</p>`;
-}
-
 /* ---------------- setup panel ---------------- */
 function numIn(id, v, step) { return `<input id="${id}" type="number" step="${step || 'any'}" value="${v}">`; }
 function renderSetup() {
@@ -727,6 +798,7 @@ function renderSetup() {
     <div class="row"><label>Gauge reading offset (in)</label>${numIn('roff', +((c.machine.rOffset || 0) / IN).toFixed(3), 0.001)}</div>
     <div class="row"><label>Punch clamp handles point</label><select id="hdl"><option value="up" ${c.machine.handlesDown ? '' : 'selected'}>Up (as in the CAD)</option><option value="down" ${c.machine.handlesDown ? 'selected' : ''}>Down</option></select></div>
     <div class="row"><label>Finger to die clearance (in)</label>${numIn('fdg', +((c.machine.fingerDieGap != null ? c.machine.fingerDieGap : 0) / IN).toFixed(3), 0.005)}</div>
+    <div class="row"><label>Bend time, punch touching the sheet to full bend (s)</label>${numIn('bsec', bendSec(), 0.1)}</div>
     <div class="row"><label>Gauge retract safety margin (in)</label>${numIn('gmar', +((c.machine.gaugeMargin != null ? c.machine.gaugeMargin : 6.35) / IN).toFixed(3), 0.01)}</div>
     <div class="row"><label>Brake table half-width, front/back (in)</label>${numIn('thalf', +((c.machine.tableHalf != null ? c.machine.tableHalf : 30) / IN).toFixed(3), 0.05)}</div>
     <div class="row"><label>Finger width (in)</label>${numIn('fwid', +(c.machine.fingerWidth / IN).toFixed(3), 0.01)}</div>
@@ -746,7 +818,7 @@ function renderSetup() {
   const g = id => parseFloat($(id).value);
   $('apply').onclick = () => {
     c.materials.forEach((m, i) => { m.radius = g('mr' + i) * IN; m.k = g('mk' + i); m.die = $('md' + i).value; m.springback = g('ms' + i) || 0; });
-    c.uts = g('uts'); c.machine.tonLimit = g('tl'); c.machine.rMax = g('rmax') * IN; c.machine.rOffset = (g('roff') || 0) * IN; c.machine.fingerWidth = g('fwid') * IN; c.machine.fingerDieGap = Math.max(0, g('fdg') || 0) * IN; c.machine.handlesDown = $('hdl').value === 'down'; c.machine.gaugeMargin = Math.max(0, g('gmar')) * IN; c.machine.tableHalf = Math.max(0.2, g('thalf')) * IN;
+    c.uts = g('uts'); c.machine.bendSec = g('bsec') > 0 ? g('bsec') : 2; c.machine.tonLimit = g('tl'); c.machine.rMax = g('rmax') * IN; c.machine.rOffset = (g('roff') || 0) * IN; c.machine.fingerWidth = g('fwid') * IN; c.machine.fingerDieGap = Math.max(0, g('fdg') || 0) * IN; c.machine.handlesDown = $('hdl').value === 'down'; c.machine.gaugeMargin = Math.max(0, g('gmar')) * IN; c.machine.tableHalf = Math.max(0.2, g('thalf')) * IN;
     c.usePlanned = $('planned').checked; c.plannedV3 = true; c.stackGapMax = Math.max(0, parseFloat($('sgap').value) || 0); c.stackShortMax = Math.max(0, parseFloat($('sshort').value) || 0); c.shortV = 2; c.punchV = 3; c.machV = 2; c.dieV = 3;
     c.gooseRelief = $('grel').value;
     saveCfg(); toolsKey = ''; if (S.model) recompute(false); S.dirty = true;
@@ -779,9 +851,8 @@ const ptsText = p => SM.punchPoints(p).map(q => (q[0] / IN).toFixed(3) + ', ' + 
 /* ---------------- tabs & controls ---------------- */
 drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSides(); applyAll(); } } });
 $('aFlip').onclick = () => { if (drawingTab && S.model) drawingTab.toggleFlip(); };
-function selectTab(n) { for (const t of ['Steps', 'Bends', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); }
-['Steps', 'Bends', 'Drawing', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
-$('gFixed').onclick = () => { S.gaugeMode = 'fixed'; applyAll(); }; $('gRetract').onclick = () => { S.gaugeMode = 'retract'; applyAll(); };
+function selectTab(n) { for (const t of ['Steps', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); }
+['Steps', 'Drawing', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
 function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { renderSteps(); if (S.view === 'brake') setHead(u ? 1 : 0); applyAll(); updateBar(); } }
 $('bPlay').onclick = () => {
   if (!S.model) return; const N = S.steps.length;
@@ -808,10 +879,10 @@ addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.
 // sample parts in samples/ for anyone without their own STEP files; the first one opens when the simulator starts
 const SAMPLES = [
   { file: 'samples/AB_Pivot_FrontBackPlate.stp', label: 'AB Pivot front/back plate' },
-  { file: 'samples/AB_Pivot_SidePlate.stp', label: 'AB Pivot side plate' },
   { file: 'samples/SMP_Side.stp', label: 'SMP side (5 bends)' },
-  { file: 'samples/GE-26507__Tower_Brace.stp', label: 'GE-26507 Tower Brace (FIRST field part)' },
-  { file: 'samples/118_UB_Rear.stp', label: 'UB rear (large, about 2 min to plan)' }];
+  { file: 'samples/AB_Pivot_SidePlate.stp', label: 'AB Pivot side plate' },
+  { file: 'samples/ElevatorSupport_InnerBracket.stp', label: 'Elevator support inner bracket' },
+  { file: 'samples/GE-26507__Tower_Brace.stp', label: 'GE-26507 Tower Brace (FIRST field part)' }];
 const DEFAULT_PART = { file: SAMPLES[0].file, name: SAMPLES[0].file.split('/').pop() };
 { const sel = $('sampleSel'); if (sel) { sel.innerHTML = '<option value="">Sample parts</option>' + SAMPLES.map((x, i) => `<option value="${i}">${x.label}</option>`).join('');
   sel.addEventListener('change', () => { const x = SAMPLES[+sel.value]; sel.value = ''; if (!x || !S.occt) return;

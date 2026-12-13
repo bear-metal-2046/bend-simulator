@@ -31,6 +31,13 @@ frames. The frames stand 29.1" apart (inside faces), centred on the tool stack, 
 C-shaped throat is 5.43" deep behind the die centre. A part wider than 29.1" with a flange that points
 back past the throat is reported as hitting "the machine side frame".
 
+WHAT THE COLLISION CHECK COVERS
+Every point of the part is checked at every 5% of the stroke against: the die and the punch stacks, the punch
+holder (mount bar and clamp plates), the punch clamp handles (or their button head screws when the handles are
+off), the die clamp bolt heads on the front of the T-slot base, the T-slot base, the bed plate under it, the two
+side frames, and the back gauge fingers and the gauge bar behind them. A back gauge hit does not block a bend:
+the step card gives a gauge move instead.
+
 3D VIEW
 The 3D view always shows the part at the brake, forming. The Part/Brake, Form/Unfold and Side/3D buttons
 were removed: step back with the play bar's back button to see a bend undone. The header shows the name

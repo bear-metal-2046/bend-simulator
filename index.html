@@ -108,6 +108,7 @@ select.btn { padding-right: 6px; max-width: 100%; }
 .pane[hidden] { display: none; }
 
 .sum { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 12px; }
+#paneSteps .sum { grid-template-columns: minmax(0, 1fr) auto auto; } #paneSteps .sum span { font-size: 13px; overflow-wrap: anywhere; }
 .sum div { background: var(--bg); border-radius: 6px; padding: 7px 10px; }
 .sum b { display: block; font: 600 11px/1.2 var(--f-display); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .sum span { font: 500 15px var(--f-mono); }
@@ -124,6 +125,10 @@ select.btn { padding-right: 6px; max-width: 100%; }
 .sub { margin-left: auto; font: 400 12px var(--f-mono); color: var(--muted); text-align: right; }
 .kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 2px 10px; margin: 8px 0 0; font-size: 13px; }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.kv dt.big { align-self: center; color: var(--ink); font-weight: 600; } .kv dd.big { font-size: 17px; font-weight: 700; color: var(--ink); }
+.gmv input { width: 7ch; text-align: right; font: inherit; padding: 2px 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); }
+.gmv .gmr { width: 22px; height: 20px; vertical-align: middle; }
+.bsel { font: inherit; padding: 2px 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); max-width: 100%; cursor: pointer; }
 .mvs { display: inline-flex; gap: 4px; margin-left: 8px; }
 .mv { display: inline-grid; place-items: center; width: 24px; height: 22px; border: 1px solid var(--line); border-radius: 5px; font-size: 11px; color: var(--muted); background: var(--panel); cursor: pointer; }
 .mv:hover { border-color: var(--accent); color: var(--fg, inherit); }
@@ -243,9 +248,6 @@ td:first-child, th:first-child { padding-left: 0; }
         <div class="hud">
           <div class="seg" role="group" aria-label="Look"><button id="realBtn" aria-pressed="false" title="Metal finish, reflections and shadows (turn off on slow computers)">Realistic</button></div>
           <div class="seg" role="group" aria-label="A side"><button id="aFlip" aria-pressed="false" title="Swap which face of the part is the A side">Flip A side</button></div>
-          <div class="seg" role="group" aria-label="Back gauge" id="gSeg" hidden>
-            <button id="gFixed" aria-pressed="true">Gauge fixed</button><button id="gRetract" aria-pressed="false">Gauge retracts</button>
-          </div>
           <div class="legend" id="legend"></div>
           <div class="galert" id="gAlert" role="status" hidden></div>
           <div class="galert warn" id="sAlert" role="status" hidden></div>
@@ -268,12 +270,10 @@ td:first-child, th:first-child { padding-left: 0; }
     <aside class="side">
       <div class="tabs" role="tablist">
         <button class="tab" role="tab" id="tabSteps" aria-selected="true">Steps</button>
-        <button class="tab" role="tab" id="tabBends" aria-selected="false">Bends</button>
         <button class="tab" role="tab" id="tabDrawing" aria-selected="false">Drawing</button>
         <button class="tab" role="tab" id="tabSetup" aria-selected="false">Setup</button>
       </div>
       <div class="pane" id="paneSteps" role="tabpanel"></div>
-      <div class="pane" id="paneBends" role="tabpanel" hidden></div>
       <div class="pane" id="paneDrawing" role="tabpanel" hidden></div>
       <div class="pane" id="paneSetup" role="tabpanel" hidden></div>
     </aside>

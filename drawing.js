@@ -113,6 +113,9 @@
       let n = [-d[1], d[0]];
       const cv = childVerts.get(e.child) || []; let sm = 0; cv.forEach(v => { sm += (F[v][0] - cx) * n[0] + (F[v][1] - cy) * n[1]; });
       if (cv.length && sm < 0) n = [-n[0], -n[1]];
+      // bend line = middle of the bend zone across its width (the brake puts the die centre there), not the average of the mesh
+      // points in the zone, which leans toward whichever side has more of them
+      { let s0 = 1e18, s1 = -1e18; zv.forEach(v => { const s = (F[v][0] - cx) * n[0] + (F[v][1] - cy) * n[1]; if (s < s0) s0 = s; if (s > s1) s1 = s; }); const mid = (s0 + s1) / 2; cx += n[0] * mid; cy += n[1] * mid; }
       bends.push({ e, i: e.i, group: e.group, dir: e.dir, theta: e.theta * R2D, r: e.piece.r, BA: e.BA, c: [cx, cy], d, n, t0, t1, width: t1 - t0 });
     }
     // distances from the bend centre line to the edge / next bend on each side, within the bend's own axial range
