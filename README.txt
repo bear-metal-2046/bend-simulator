@@ -1,10 +1,9 @@
-Bear Metal 2046 Bend Simulator - Release V1.0 (December 13, 2026)
+Bear Metal 2046 Bend Simulator - Release V1.1 (December 14, 2026)
 
 VERSION
-V1.0 is the first release the team shares with others. It includes the back gauge lower finger set 0.010" above the die
-top when it sits over the die (R 0.385" for that case). The version shows in small grey text after the title in the header.
-When you make a new release, change the label in index.html (search for "V1.0") and add a line here.
-  V1.0  2026-12-13  First shared release.
+The version shows in small grey text after the title in the header. What changed in each release is in CHANGELOG.txt.
+When you make a new release, change the label in index.html (search for "V1.1", two places) and add a section at the
+top of CHANGELOG.txt.
 
 SELF-HOSTING
 1. Unzip this folder anywhere.

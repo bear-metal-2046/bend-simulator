@@ -34,6 +34,8 @@ function mergeCfg(base, saved) {
   if (saved.dieV === 3) base.dieV = 3;
   if (saved.machine) { const keep = {}; if (saved.machV !== 2) ['tableHalf', 'bedHalf', 'baseH', 'slotHalf', 'slotDepth'].forEach(k => keep[k] = base.machine[k]); Object.assign(base.machine, saved.machine, keep); }
   if (saved.machV === 2) base.machV = 2;
+  // Dec 2026: the back gauge X travel is 16.375 in from the die centre line (was set to 4.8 in): older saves get the new travel once
+  if (saved.machine && saved.rMaxV !== 1) base.machine.rMax = SM.defaultConfig().machine.rMax;
   return base;
 }
 function loadCfg() { let s = null; try { s = JSON.parse(localStorage.getItem('titanBendCfg') || 'null'); } catch (e) {} const c = mergeCfg(SM.defaultConfig(), s), d = SM.defaultConfig().machine; if (c.machine.fingerWidth < 30 || c.machine.fingerHeight > 11) { c.machine.fingerWidth = d.fingerWidth; c.machine.fingerHeight = d.fingerHeight; } return c; }
@@ -590,7 +592,7 @@ function updateReadout() {
     el.innerHTML = rd('Flat blank', `${inch(f.width, 2)} \u00d7 ${inch(f.height, 2)}`) + rd('Sheet', `${mat.name} 5052`) + rd('Bends formed', `${done} / ${m.groups.length}`) + (S.model.warnings.length ? rd('Notes', S.model.warnings.length + ' \u2014 see Bends tab') : '');
   } else {
     const st = S.steps[S.stepIdx], b = st.b, off = S.cfg.machine.rOffset || 0;
-    el.innerHTML = rd('Gauge X (lower edge)', inch(gaugeXR(st).x + gaugeDY(st, S.p)), true) + rd('Gauge R (height)', inch(gaugeXR(st).r)) + rd('Finger', b.fingerPos === 'toe' ? 'Bottom (lower edge)' : 'Top (upper edge)') + rd('Punch', b.punch.name.split(' ').slice(0, 3).join(' ')) + rd('Die', st.ev.die ? st.ev.die.name.replace(/^Acute Die /, 'Acute ') : '\u2014') + rd('Punch stack', st.ev.stack ? shortStack(st.ev.stack) : '\u2014') + rd('Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : '\u2014') + rd('Bend angle', `${mang(st.angle).toFixed(0)}\u00b0 \u00b7 ${mang(S.p * st.angle).toFixed(0)}\u00b0 now`);
+    el.innerHTML = rd('Gauge X (lower edge)', inch(gaugeXR(st).x + gaugeDY(st, S.p)), true) + rd('Gauge R (height)', inch(gaugeXR(st).r)) + rd('Finger', b.fingerPos === 'toe' ? 'G54 - lower edge' : 'G55 - upper edge') + rd('Punch', b.punch.name.split(' ').slice(0, 3).join(' ')) + rd('Die', st.ev.die ? st.ev.die.name.replace(/^Acute Die /, 'Acute ') : '\u2014') + rd('Punch stack', st.ev.stack ? shortStack(st.ev.stack) : '\u2014') + rd('Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : '\u2014') + rd('Bend angle', `${mang(st.angle).toFixed(0)}\u00b0 \u00b7 ${mang(S.p * st.angle).toFixed(0)}\u00b0 now`);
   }
 }
 function updateBar() {
@@ -671,7 +673,7 @@ function stepHTML(st, label) {
   const short = n => String(n).replace(/\s+(Punch|Die)\b/i, '');
   const pSel = sel('punch', S.cfg.punches.map(p => [p.id, short(p.name)]), bt.punch || b.punch.id, 'Punch', !!bt.punch);
   const dSel = sel('die', S.cfg.dies.map(d => [d.id, short(d.name)]), bt.die || ev.die.id, 'Die', !!bt.die);
-  const fSel = sel('finger', [['riser', 'Upper edge'], ['toe', 'Lower edge']], bt.finger || (b.fingerPos === 'toe' ? 'toe' : 'riser'), 'Gauge finger', !!bt.finger);
+  const fSel = sel('finger', [['toe', 'G54 - Finger lower edge'], ['riser', 'G55 - Finger upper edge']], bt.finger || (b.fingerPos === 'toe' ? 'toe' : 'riser'), 'Gauge finger', !!bt.finger);
   // punch and die stacks: the simulator's, or one the operator picks from the stacks the pieces on hand can make for this bend
   const stKey = k => k ? k.parts.join('+') + '|' + (+(k.gap || 0)).toFixed(4) : '';
   const stLbl = k => !k ? 'none fits' : k.split ? k.split.map(x => x.join('+') + '"').join(' | ') : k.parts.map(x => x + '"').join(' + ') + (k.parts.length > 1 ? ' = ' + (k.length / IN).toFixed(2) + '"' : '') + gapTxt(k);
@@ -697,7 +699,7 @@ function stepHTML(st, label) {
   if (mvs.d > 0 && x0 + mvs.d * IN > S.cfg.machine.rMax) chips.push(`<span class="chip bad">X ${inch(x0 + mvs.d * IN)} after the move is past the X travel of ${inch(S.cfg.machine.rMax)}</span>`);
   const ed = S.edgeDist && S.edgeDist[st.gid] != null ? S.edgeDist[st.gid] : (ev.ok ? b.R : null);
   return `<div class="step" role="button" tabindex="0" data-i="${st.i}" aria-current="false">
-    <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0${ed ? ` \u00b7 ${(Math.round(ed / IN * 1e4) / 1e4).toFixed(3)}" to edge` : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
+    <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
     <dl class="kv">
       <dt>Punch</dt><dd>${pSel}</dd>
       <dt>Punch stack</dt><dd>${psSel}</dd>
@@ -705,6 +707,7 @@ function stepHTML(st, label) {
       <dt>Die stack</dt><dd>${dsSel}</dd>
       ${ev.length ? `<dt>Bend width</dt><dd>${(Math.round(ev.length / IN * 1e4) / 1e4).toFixed(2)}"</dd>` : ''}
       <dt>Gauge finger</dt><dd>${fSel}</dd>
+      ${ed ? `<dt>Edge to bend line</dt><dd>${(Math.round(ed / IN * 1e4) / 1e4).toFixed(3)}"</dd>` : ''}
       <dt>X</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gx" value="${(Math.round(xr.x / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge X, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dx) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gx" title="Back to the simulator's X ${(xr.ax / IN).toFixed(3)}&quot;" aria-label="Reset back gauge X">\u21ba</span>` : ''}${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>
       <dt>R</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gr" value="${(Math.round(xr.r / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge R, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dr) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gr" title="Back to the simulator's R ${(xr.ar / IN).toFixed(3)}&quot;" aria-label="Reset back gauge R">\u21ba</span>` : ''}</dd>
       <dt>Gauge move</dt><dd class="gmv"><label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="d" value="${mvs.d.toFixed(2)}" aria-label="Gauge move distance, inches, bend ${st.gid + 1}">"</label> at <label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="v" value="${mvs.v}" aria-label="Gauge move speed, inches per minute, bend ${st.gid + 1}"> in/min</label>${mvs.user ? ` <span class="mv gmr" role="button" tabindex="0" data-g="${st.gid}" title="Back to the simulator's setting (${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)" aria-label="Reset gauge move">\u21ba</span>` : ''}</dd>
@@ -795,7 +798,7 @@ function renderSetup() {
     <div class="row"><label>Tensile strength (MPa)</label>${numIn('uts', c.uts, 1)}</div></div>
    <div><h3>Machine</h3>
     <div class="row"><label>Force limit (tons)</label>${numIn('tl', c.machine.tonLimit, 1)}</div>
-    <div class="row"><label>X travel (in)</label>${numIn('rmax', +(c.machine.rMax / IN).toFixed(2), 0.1)}</div>
+    <div class="row"><label>X travel (in)</label>${numIn('rmax', +(c.machine.rMax / IN).toFixed(3), 0.001)}</div>
     <div class="row"><label>Gauge reading offset (in)</label>${numIn('roff', +((c.machine.rOffset || 0) / IN).toFixed(3), 0.001)}</div>
     <div class="row"><label>Punch clamp handles point</label><select id="hdl"><option value="up" ${c.machine.handlesDown ? '' : 'selected'}>Up (as in the CAD)</option><option value="down" ${c.machine.handlesDown ? 'selected' : ''}>Down</option></select></div>
     <div class="row"><label>Lower finger gap above the die top, when over the die (in)</label>${numIn('flift', +((c.machine.fingerLift != null ? c.machine.fingerLift : 0.254) / IN).toFixed(3), 0.005)}</div>

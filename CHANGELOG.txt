@@ -1,0 +1,25 @@
+Bear Metal 2046 Bend Simulator - CHANGELOG
+Newest release first. Each release lists what changed and which files were updated.
+
+V1.1  2026-12-14
+  Faster
+  - Bend planning is about 2 to 3 times faster on normal parts and up to 7 times faster on big parts
+    (default part: 19 s -> 8 s; 118_UB_Rear: 5.5 min -> 45 s). Every collision check still runs; points of
+    the part far from the die, punch, holder, handles, clamp bolts, T-slot base and frame are skipped because
+    they cannot hit anything, and work shared by every tool option for a bend is done once. Plans are
+    identical to V1.0.
+  Back gauge
+  - X travel is now 16.375" from the die centre line (was 4.8"). A bend that needs more shows a warning on
+    its step card. Setups saved in a browser are moved to 16.375" once; it can still be changed on Setup.
+  - Fixed: a finger can again slide along the contact edge to get clear of a tool block or a flange that
+    swings up (a line of code had been merged into a comment). No sample part's finger positions changed.
+  Step cards
+  - New line "Edge to bend line" right above X; the value was removed from the card title.
+  - Gauge finger choices are now "G54 - Finger lower edge" and "G55 - Finger upper edge", as on the machine.
+    The finger reading under the 3D view matches.
+  - Label column widened so every label fits on one line.
+  Files: engine.js, app.js, index.html, README.txt, CHANGELOG.txt (new)
+
+V1.0  2026-12-13
+  First shared release. Includes the back gauge lower finger set 0.010" above the die top when it sits
+  over the die (R 0.385" for that case).

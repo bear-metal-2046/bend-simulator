@@ -52,6 +52,7 @@ function eig3(A) { // symmetric 3x3 Jacobi; returns {vals, vecs(columns as array
 /* ---------- configuration defaults (user-editable in UI) ---------- */
 SM.IN = 25.4;
 SM.defaultConfig = () => ({
+  rMaxV: 1,   // back gauge X travel set to the measured 16.375 in (Dec 2026); older saved setups are updated once
   // tested values supplied by the user (inside radius mm, K-factor), keyed by thickness in inches
   materials: [
     { name: '0.040"', t: 0.040 * 25.4, radius: 0.039 * 25.4, k: 0.43, die: 'acute16', springback: 0 },
@@ -86,7 +87,7 @@ SM.defaultConfig = () => ({
   gooseRelief: 'auto',   // 'auto' = either way round, whichever keeps folded flanges off the back gauge; or 'front' / 'back'
   // tooling segments on hand (inches): the dies and the 30 deg punch (two 2" pieces each); other punches list their own
   segments: [1, 2, 2, 4, 8, 16], plannedSegments: [1.25, 1.5, 1.75], usePlanned: false, stackGapMax: 0.38, stackShortMax: 0.38,   // until the 1.25/1.5/1.75 in pieces arrive: then 0.25 gap and 0.125 per end (0.25 total)
-  machine: { fingerWidth: 50.8, fingerBody: 76.2, fingerFoot: 25.4, fingerBelow: 9.525, slotW: 31.78, slotD: 29.2, fingerCount: 2, tonLimit: 25, bedLength: 33 * 25.4, rMin: 0, rMax: 4.8 * 25.4, fingerDieGap: 0, fingerLift: 0.254, gaugeMargin: 6.35, tableHalf: 30, baseH: 30.23, slotHalf: 6.92, slotDepth: 13.34, bedHalf: 420.29, fingerHeight: 9.525, strokeLimit: 4 * 25.4, daylight: 9 * 25.4 },
+  machine: { fingerWidth: 50.8, fingerBody: 76.2, fingerFoot: 25.4, fingerBelow: 9.525, slotW: 31.78, slotD: 29.2, fingerCount: 2, tonLimit: 25, bedLength: 33 * 25.4, rMin: 0, rMax: 16.375 * 25.4, fingerDieGap: 0, fingerLift: 0.254, gaugeMargin: 6.35, tableHalf: 30, baseH: 30.23, slotHalf: 6.92, slotDepth: 13.34, bedHalf: 420.29, fingerHeight: 9.525, strokeLimit: 4 * 25.4, daylight: 9 * 25.4 },
 });
 
 /* =====================================================================
@@ -329,6 +330,7 @@ function assignZones(m, P, Nn, key) {
  * ===================================================================== */
 SM.buildKinematics = function (m, K) {
   m._dpose = null; m._dhit = null;   // posed copies and last hit points kept by the collision check
+  m._cmn = null; m._qpose = null; m._fref = null;   // per-bend set-up facts, quick-test poses and finger edges, shared while one plan is made
   const pos = m.mesh.pos; const P = i => [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]];
   m.K = K;
   for (const e of m.edges) {
@@ -458,8 +460,15 @@ SM.materialDelta = (cfg, t) => Math.abs(SM.matchMaterial(cfg, t).t - t);
  * ===================================================================== */
 const polyArea2 = poly => { let a = 0; for (let i = 0; i < poly.length; i++) { const p = poly[i], q = poly[(i + 1) % poly.length]; a += p[0] * q[1] - q[0] * p[1]; } return a / 2; };
 function pip(poly, y, z) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > z) !== (b[1] > z) && y < (b[0] - a[0]) * (z - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; }
-function distEdges(poly, y, z) { let d = 1e18; for (let i = 0; i < poly.length; i++) { const a = poly[i], b = poly[(i + 1) % poly.length], ex = b[0] - a[0], ez = b[1] - a[1], l2 = ex * ex + ez * ez; let t = l2 ? ((y - a[0]) * ex + (z - a[1]) * ez) / l2 : 0; t = Math.max(0, Math.min(1, t)); d = Math.min(d, Math.hypot(y - a[0] - t * ex, z - a[1] - t * ez)); } return d; }
-function inside(poly, y, z, margin) { return pip(poly, y, z) && distEdges(poly, y, z) > margin; }
+function distEdges(poly, y, z) { let d = 1e36; for (let i = 0, n = poly.length; i < n; i++) { const a = poly[i], b = poly[i + 1 === n ? 0 : i + 1], ex = b[0] - a[0], ez = b[1] - a[1], l2 = ex * ex + ez * ez; let t = l2 ? ((y - a[0]) * ex + (z - a[1]) * ez) / l2 : 0; t = t < 0 ? 0 : t > 1 ? 1 : t; const qy = y - a[0] - t * ex, qz = z - a[1] - t * ez, d2 = qy * qy + qz * qz; if (d2 < d) d = d2; } return Math.sqrt(d); }
+/* Inside the outline and more than `margin` from its edges. A point that far inside always lies inside the outline's box shrunk by
+ * `margin` on every side (a straight line out of the box would cross an edge closer than that), so points outside that box are
+ * answered at once without the full test. Same answer, much less work: most points of a part are nowhere near a tool. */
+function polyBox(poly) { let b = poly._bb; if (b) return b; let a = 1e18, c = 1e18, d = -1e18, e = -1e18; for (let i = 0; i < poly.length; i++) { const q = poly[i]; if (q[0] < a) a = q[0]; if (q[0] > d) d = q[0]; if (q[1] < c) c = q[1]; if (q[1] > e) e = q[1]; } b = [a, c, d, e]; Object.defineProperty(poly, '_bb', { value: b }); return b; }
+function inside(poly, y, z, margin) {
+  if (margin > 0) { const b = polyBox(poly), g = margin - 1e-9; if (y < b[0] + g || y > b[2] - g || z < b[1] + g || z > b[3] - g) return false; }
+  return pip(poly, y, z) && distEdges(poly, y, z) > margin;
+}
 SM._inside = inside;
 
 SM.dieProfile = function (d) { // (y,z) polygon of die material; shoulders at z=0
@@ -663,9 +672,9 @@ SM.fingerRef = function (P, mach, zlo, zhi) {
 /* Another straight stretch of the back edge for the fingers. The edge profile (farthest-back point per 2 mm along X) is split into
  * flat stretches; a stretch closer to the die qualifies when two fingers fit on it with nothing behind it (a nub) inside either finger,
  * 0.05 in to spare. Picked only when the farthest-back stretch takes just one finger. */
-SM.fingerLevel = function (P, mach, zlo, zhi, fr) {
+SM.fingerLevel = function (P, mach, zlo, zhi, fr, count) {   // count: how many points P stands for, when P holds only the deciding ones
   const fwid = mach.fingerWidth || 50.8, half = fwid / 2, gap = 1.27, bin = 2, minOv = 12;
-  const pts = P.filter(p => p[2] <= zhi && p[2] > zlo); if (pts.length < 4) return null;
+  const pts = P.filter(p => p[2] <= zhi && p[2] > zlo); if ((count != null ? count : pts.length) < 4) return null;
   let x0 = 1e9, x1 = -1e9; pts.forEach(p => { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; });
   const nb = Math.ceil((x1 - x0) / bin) + 1, prof = new Array(nb).fill(-1e9);
   pts.forEach(p => { const k = Math.round((p[0] - x0) / bin); if (p[1] > prof[k]) prof[k] = p[1]; });
@@ -765,7 +774,10 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   const tons = 1.42 * cfg.uts * m.t * m.t * Ltot / die.v / 8896.44; out.tons = tons;   // air-bend estimate
   const dieP = SM.dieProfile(die);
   const springDeg = mat.springback || 0, samples = [0, 0.25, 0.5, 0.75, 1.0].concat(springDeg ? [1 + springDeg / thetaDeg] : []);
-  const commons = [0, 1].map(flip => {
+  // the part on the die for this bend (legs, gauge edge, bend span) is the same for every punch and stack tried: worked out once per plan
+  const fKey = [...formed].sort((a, b) => a - b).join(','), cmKey = [g.id, fKey, die.id, die.v, die.width, mach.fingerHeight, mach.fingerWidth, mach.rMax, vl === m.sample ? 's' : 'o'].join('|');
+  m._cmn = m._cmn || new Map(); let commons = vl === m.sample ? m._cmn.get(cmKey) : null;
+  if (!commons) { commons = [0, 1].map(flip => {
     const cm = { flip, reasons: [], soft: [] };
     const p0 = SM.brakePose(m, g, formed, 0, flip, die, vl);
     // X extent of the bend zone of every edge in this group (all vertices, brake frame)
@@ -808,9 +820,9 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
     const minFlange = die.v * 0.5 + m.t;
     if (R < minFlange) cm.reasons.push('back leg ' + (R / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
     if (front < minFlange) cm.reasons.push('front leg ' + (front / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
-    if (R > mach.rMax) cm.soft.push('back gauge reach ' + (R / 25.4).toFixed(2) + '" exceeds X travel ' + (mach.rMax / 25.4).toFixed(1) + '"');
+    if (R > mach.rMax) cm.soft.push('back gauge reach ' + (R / 25.4).toFixed(2) + '" is past the back gauge X travel of ' + (mach.rMax / 25.4).toFixed(3) + '" from the die centre');
     return cm;
-  });
+  }); if (vl === m.sample) m._cmn.set(cmKey, commons); }
   // one continuous tool stack must cover the whole span of the bend line (several edges on one line, e.g. a flange at each end of a part)
   const span = Math.max(Ltot, commons[0].xhi - commons[0].xlo); out.span = span;
   const forced = opts.stack && opts.stack.length + SM.shortMax(cfg) + 0.01 >= span ? opts.stack : null;   // reuse a longer stack already in the brake (saves a tool change)
@@ -861,6 +873,14 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
     }
     return L;
   };
+  // the thinned sample posed at one stroke point: the same for every punch and layout, so posed once per plan
+  m._qpose = m._qpose || new Map();
+  const qPose = (sg, flip) => {
+    if (vl !== m.sample) return SM.brakePose(m, g, formed, sg, flip, die, vl);
+    const k = g.id + '|' + fKey + '|' + flip + '|' + die.id + '|' + sg; let r = m._qpose.get(k);
+    if (!r) { const pz = SM.brakePose(m, g, formed, sg, flip, die, vl); r = { pts: pz.pts, innerApexZ: pz.innerApexZ }; m._qpose.set(k, r); }
+    return r;
+  };
   const runPunch = (pu, kinds) => {
     const res = [];
     commons.forEach(cm => layouts(cm).filter(l => kinds(l)).forEach(lay => {
@@ -871,7 +891,7 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
       let coll = null, deepest = 0; const tips = [];
       for (const sg of samples) {
         if (coll) break;
-        const pz = SM.brakePose(m, g, formed, sg, cm.flip, die, vl), tip = pz.innerApexZ; deepest = Math.min(deepest, tip); tips.push(tip);
+        const pz = qPose(sg, cm.flip), tip = pz.innerApexZ; deepest = Math.min(deepest, tip); tips.push(tip);
         const pun = SM.punchProfile(pu, tip);
         for (let i = 0; i < pz.pts.length; i++) {
           const p = pz.pts[i];
@@ -892,7 +912,7 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
       }
       if (coll) op.reasons.push(coll);
       // the part swinging down behind the die (into the back gauge / lower beam area) is a bad setup even when nothing is hit yet
-      if (!coll) { const pzE = SM.brakePose(m, g, formed, samples[samples.length - 1], cm.flip, die, vl); if (pzE.pts.some(p => p[1] > die.width / 2 + 5 && p[2] < -15)) op.soft.push('the part hangs down behind the die toward the back gauge'); }
+      if (!coll) { const pzE = qPose(samples[samples.length - 1], cm.flip); if (pzE.pts.some(p => p[1] > die.width / 2 + 5 && p[2] < -15)) op.soft.push('the part hangs down behind the die toward the back gauge'); }
       op.depth = deepest; op.tips = tips; res.push(op);
     }));
     return res;
@@ -949,19 +969,48 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
         }
         return null;
       };
+      /* Speed-up, same answers: test() can only report something for a point that lies (seen from the end of the brake, in Y and Z)
+       * in one of these boxes: bed plate, side frames, die clamp bolts, T-slot base, die, punch holder and handles, punch. A point
+       * outside all of them is clear whatever its X, so it is skipped; for a mesh edge, the box around both of its ends is checked
+       * once, and when that misses every obstacle box, none of the points sampled along the edge need testing. */
+      const F = SM.FRAME, Hd = die.height, ep = 1e-6, zt0 = tip + pu.height - 119.9;
+      const RB = [-(F.plateHalf - 0.35), F.plateHalf - 0.35, -bt0 - F.plateDepth - Hd, -bt0 + 0.35 - Hd,   // bed plate
+        -(th0 + 8.4), -(th0 - 0.5), zb - 6.6, zb + 6.6,                                                // die clamp bolts
+        -th, th, -Hd - bt0, -Hd + 0.35,                                                                   // T-slot base
+        dMin[0] + 0.35, dMax[0] - 0.35, dMin[1] + 0.35, dMax[1] - 0.35,                                   // die (a point more than 0.35 mm inside it)
+        -66, 20, 75 + zt0, 215 + zt0,                                                                     // punch holder and clamp handles
+        pMin[0] + 0.35, pMax[0] - 0.35, pMin[1] + tip + 0.35, pMax[1] + tip - 0.35];                      // punch
+      for (let q = 0; q < 24; q += 2) RB[q] -= ep, RB[q + 1] += ep;   // a hair bigger, for rounding along an edge
+      const fz0 = -335 - Hd, fz1 = 268.2 - Hd;   // side frames: behind y = plateHalf, except the open throat (two clear rectangles)
+      const fx0 = F.xIn + 0.35 - ep, fx1 = F.xOut - 0.35 + ep;   // the side frames stand only this far either side of the tools' centre
+      const near = (x0, x1, y0, y1, z0, z1) => {
+        for (let q = 0; q < 24; q += 4) if (y1 >= RB[q] && y0 <= RB[q + 1] && z1 >= RB[q + 2] && z0 <= RB[q + 3]) return true;
+        const a0 = x0 - tcm, a1 = x1 - tcm;
+        if (y1 >= F.plateHalf - ep && z1 >= fz0 - ep && z0 <= fz1 + ep && ((a1 >= fx0 && a0 <= fx1) || (a0 <= -fx0 && a1 >= -fx1))) {
+          const zb0 = z0 + Hd, zb1 = z1 + Hd;
+          if (y0 >= F.plateHalf + ep && y1 <= 87.1 - ep && zb0 >= -68.3 + ep && zb1 <= 166.6 - ep) return false;
+          if (y0 >= F.plateHalf + ep && y1 <= 137.9 - ep && zb0 >= -17.5 + ep && zb1 <= 115.8 - ep) return false;
+          return true;
+        }
+        return false;
+      };
       if (si === 0) {   // flat sheet lying right under the punch line but beyond the bend (e.g. a panel edge beside a tab): the punch would land on it
         const cls = op.clusters && op.clusters.length ? op.clusters : [[op.xlo, op.xhi]], inBend = x => cls.some(q => x > q[0] - 0.5 && x < q[1] + 0.5);
         // only material that really crosses the bend line counts; the rounded corners of a bend relief end on the bend-zone edge (about 1 mm off the line) and are not landed on
         const under = (x, y, z) => inTool(x) && !inBend(x) && Math.abs(y) < 0.6 && z > -1 && z < m.t + 1;
-        for (let v = 0; v < nV; v++) if (under(X[v], Y[v], Z[v])) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x: X[v], y: Y[v], z: Z[v], beside: true };
-        for (let kk = 0; kk < LE.length; kk++) { const k = LE[kk], a = E[k], c = E[k + 1], dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], len = Math.hypot(dx, dy, dz), n = Math.ceil(len / 1);
+        for (let v = 0; v < nV; v++) if (Math.abs(Y[v]) < 0.6 && under(X[v], Y[v], Z[v])) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x: X[v], y: Y[v], z: Z[v], beside: true };
+        for (let kk = 0; kk < LE.length; kk++) { const k = LE[kk], a = E[k], c = E[k + 1];
+          if (Math.min(Y[a], Y[c]) > 0.6 + ep || Math.max(Y[a], Y[c]) < -0.6 - ep || Math.min(Z[a], Z[c]) > m.t + 1 + ep || Math.max(Z[a], Z[c]) < -1 - ep) continue;
+          const dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], len = Math.hypot(dx, dy, dz), n = Math.ceil(len / 1);
           for (let j = 1; j < n; j++) { const f = j / n, x = X[a] + dx * f, y = Y[a] + dy * f, z = Z[a] + dz * f; if (under(x, y, z)) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x, y, z, beside: true }; } }
       }
-      for (let v = 0; v < nV; v++) { const r = test(X[v], Y[v], Z[v]); if (r) { m._dhit.set(hk, sg); return { what: r, at: sg, x: X[v], y: Y[v], z: Z[v] }; } }
+      for (let v = 0; v < nV; v++) { const x = X[v], y = Y[v], z = Z[v]; if (!near(x, x, y, y, z, z)) continue; const r = test(X[v], y, z); if (r) { m._dhit.set(hk, sg); return { what: r, at: sg, x: X[v], y: Y[v], z: Z[v] }; } }
       for (let kk = 0; kk < LE.length; kk++) {
-        const k = LE[kk], a = E[k], c = E[k + 1], dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], len = Math.hypot(dx, dy, dz); if (len < 3) continue;
+        const k = LE[kk], a = E[k], c = E[k + 1], xa = X[a], xc = X[c], ya = Y[a], yc = Y[c], za = Z[a], zc = Z[c];
+        if (!near(xa < xc ? xa : xc, xa < xc ? xc : xa, ya < yc ? ya : yc, ya < yc ? yc : ya, za < zc ? za : zc, za < zc ? zc : za)) continue;
+        const dx = X[c] - X[a], dy = yc - ya, dz = zc - za, len = Math.hypot(dx, dy, dz); if (len < 3) continue;
         const n = Math.ceil(len / 2);
-        for (let j = 1; j < n; j++) { const f = j / n, r = test(X[a] + dx * f, Y[a] + dy * f, Z[a] + dz * f); if (r) { m._dhit.set(hk, sg); } if (r) return { what: r, at: sg, x: X[a] + dx * f, y: Y[a] + dy * f, z: Z[a] + dz * f }; }
+        for (let j = 1; j < n; j++) { const f = j / n, xj = X[a] + dx * f, yj = Y[a] + dy * f, zj = Z[a] + dz * f; if (!near(xj, xj, yj, yj, zj, zj)) continue; const r = test(xj, yj, zj); if (r) { m._dhit.set(hk, sg); } if (r) return { what: r, at: sg, x: X[a] + dx * f, y: Y[a] + dy * f, z: Z[a] + dz * f }; }
       }
     }
     return null;
@@ -970,29 +1019,55 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   // ('low') and with the finger turned over ('high'); a finger may slide along the contact edge to get clear of a tool block.
   const placeFingers = op => {
     const t = m.t, fwid = mach.fingerWidth || 50.8, half = fwid / 2, fh = mach.fingerHeight, below = mach.fingerBelow != null ? mach.fingerBelow : 9.525, body = mach.fingerBody || 76.2, foot = mach.fingerFoot || 25.4;
-    const pA = SM.brakePose(m, g, formed, 0, op.flip, die, []), PP = pA.pose.pos, nV = m.nV, X = new Float32Array(nV), Y = new Float32Array(nV), Z = new Float32Array(nV);
-    for (let v = 0; v < nV; v++) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); X[v] = q[0] - op.xc; Y[v] = q[1]; Z[v] = q[2]; }
-    const E = SM.edgeList(m), pun = op.tips.map(tp => SM.punchProfile(op.punch, tp)), blocks = (op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), dblocks = (op.dieBlocks || op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), gm = mach.fingerDieGap != null ? mach.fingerDieGap : 0;   // clear gap the fingers keep from the die (16 mm die: lower edge at X 0.590 + this)
+    // the edge the fingers touch (and where two fingers go on it) depends only on how the flat part lies on the die: found once per plan
+    m._fref = m._fref || new Map();
+    const frKey = [g.id, fKey, op.flip ? 1 : 0, die.id, op.xc, t, fwid, fh, below, foot].join('|');
+    let frs = m._fref.get(frKey);
+    if (!frs) {
+      frs = {};
+      const pA = SM.brakePose(m, g, formed, 0, op.flip, die, []), PP = pA.pose.pos, nV = m.nV, X = new Float32Array(nV), Y = new Float32Array(nV), Z = new Float32Array(nV);
+      for (let v = 0; v < nV; v++) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); X[v] = q[0] - op.xc; Y[v] = q[1]; Z[v] = q[2]; }
+      const E = SM.edgeList(m);
+      for (const orient of ['riser', 'toe']) {
+        const toe = orient === 'toe', zlo = toe ? t - below : -0.5, zhi = toe ? t + 0.3 : fh;
+        // points every 1.5 mm along the mesh edges in the finger band. Only the points that can decide the answer are kept (the edge
+        // farthest back and everything within 1 mm of it, the farthest-back point of each 2 mm strip, the ends): fingerRef and
+        // fingerLevel give the same result from these as from all of them, without building a list of a million points on big parts.
+        const walk = fn => { for (let e = 0; e < E.length; e += 2) {
+          const a = E[e], c = E[e + 1]; if (Math.min(Z[a], Z[c]) > zhi || Math.max(Z[a], Z[c]) < zlo) continue;
+          const dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], n = Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / 1.5));
+          for (let i = 0; i <= n; i++) { const u = i / n, z = Z[a] + dz * u; if (z <= zhi && z > zlo) fn(X[a] + dx * u, Y[a] + dy * u, z); }
+        } };
+        let R = 0, front = 0, cnt = 0, x0 = 1e9, x1 = -1e9;
+        walk((x, y) => { cnt++; if (y > R) R = y; if (-y > front) front = -y; if (x < x0) x0 = x; if (x > x1) x1 = x; });
+        const nb = cnt ? Math.ceil((x1 - x0) / 2) + 1 : 0, prof = new Float64Array(nb).fill(-1e9);
+        walk((x, y) => { const k = Math.round((x - x0) / 2); if (y > prof[k]) prof[k] = y; });
+        const pts = [];
+        walk((x, y, z) => { if (y > R - 1.0 || y === prof[Math.round((x - x0) / 2)] || x === x0 || x === x1 || -y === front) pts.push([x, y, z]); });
+        let fr = SM.fingerRef(pts, mach, zlo, zhi); if (!fr.fingers.length) { frs[orient] = null; continue; }
+        // a narrow nub that sticks out farthest is a poor stop: the operator cannot hold the part square on one finger. When a wider
+        // straight stretch of the edge a little closer to the die takes two fingers that stay clear of the nub, register there instead.
+        { const lv = SM.fingerLevel(pts, mach, zlo, zhi, fr, cnt); if (lv) { fr = Object.assign({}, fr, lv); } }
+        // the stretches of the contact edge (within 1 mm of the gauge line R): a finger may slide along these to get clear of a tool block
+        const xs = [], ci = []; walk((x, y) => { if (y > fr.R - 1 && y < fr.R + 1) xs.push(x); }); xs.sort((a, b) => a - b);
+        { let st = xs[0], pv = xs[0]; for (let i = 1; i < xs.length; i++) { if (xs[i] - pv > 3) { ci.push([st, pv]); st = xs[i]; } pv = xs[i]; } if (xs.length) ci.push([st, pv]); }
+        frs[orient] = fr; frs[orient + 'Ci'] = ci;
+      }
+      m._fref.set(frKey, frs);
+    }
+    const pun = op.tips.map(tp => SM.punchProfile(op.punch, tp)), blocks = (op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), dblocks = (op.dieBlocks || op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), gm = mach.fingerDieGap != null ? mach.fingerDieGap : 0;   // clear gap the fingers keep from the die (16 mm die: lower edge at X 0.590 + this)
     const res = {};
     for (const orient of ['riser', 'toe']) {
-      const toe = orient === 'toe', zlo = toe ? t - below : -0.5, zhi = toe ? t + 0.3 : fh, off = toe ? foot : 0, pts = []; let zo = toe ? t : 0;
-      for (let e = 0; e < E.length; e += 2) {
-        const a = E[e], c = E[e + 1]; if (Math.min(Z[a], Z[c]) > zhi || Math.max(Z[a], Z[c]) < zlo) continue;
-        const dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], n = Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / 1.5));
-        for (let i = 0; i <= n; i++) { const u = i / n; pts.push([X[a] + dx * u, Y[a] + dy * u, Z[a] + dz * u]); }
-      }
-      let fr = SM.fingerRef(pts, mach, zlo, zhi); if (!fr.fingers.length) { res[orient] = null; continue; }
-      // a narrow nub that sticks out farthest is a poor stop: the operator cannot hold the part square on one finger. When a wider
-      // straight stretch of the edge a little closer to the die takes two fingers that stay clear of the nub, register there instead.
-      { const lv = SM.fingerLevel(pts, mach, zlo, zhi, fr); if (lv) { fr = Object.assign({}, fr, lv); } }
-      const R = fr.R, Rr = R + off, ci = [];
+      const toe = orient === 'toe', off = toe ? foot : 0; let zo = toe ? t : 0;
+      const fr = frs[orient]; if (!fr) { res[orient] = null; continue; }
+      const R = fr.R, Rr = R + off, ci = frs[orient + 'Ci'];
       // upper edge: the lower finger sticks out a finger-foot (1") in front of it. That nose must stay behind the die, also when the
       // fingers sit beside a short tool stack; a short flange that would bring it in over the die uses the lower edge instead
       if (!toe && R - foot < die.width / 2 + 0.01) { res[orient] = null; continue; }   // shop rule: upper edge only when the lower finger (X) is at least half the die width behind the die centre
       // lower edge in front of the back of the die (X < die half width): the machine raises R until the bottom of the lower finger clears the die top
       // R for the lower edge, as BendCut sets it: lower edge over the die (X < die half width) -> raise until the finger bottom sits on
       // the die top (R = finger depth, no gap: the fingers pivot); otherwise centre the sheet thickness on the lower finger's face
-      if (toe) zo = R < die.width / 2 ? below + (mach.fingerLift != null ? mach.fingerLift : 0.254) : (below + t) / 2;   // over the die: 0.010 in clear of the die top { const xs = pts.filter(q => q[1] > R - 1 && q[1] < R + 1 && q[2] <= zhi && q[2] > zlo).map(q => q[0]).sort((a, b) => a - b); let st = xs[0], pv = xs[0]; for (let i = 1; i < xs.length; i++) { if (xs[i] - pv > 3) { ci.push([st, pv]); st = xs[i]; } pv = xs[i]; } if (xs.length) ci.push([st, pv]); }
+      if (toe) zo = R < die.width / 2 ? below + (mach.fingerLift != null ? mach.fingerLift : 0.254) : (below + t) / 2;   // over the die: 0.010 in clear of the die top
       const hits = fx => {   // finger solid (riser at Rr, ledge top at zo) against the die and the punch at every stroke sample
         const overD = dblocks.some(bk => fx + half > bk[0] && fx - half < bk[1]), overP = blocks.some(bk => fx + half > bk[0] && fx - half < bk[1]);
         if (!overD && !overP) return false;

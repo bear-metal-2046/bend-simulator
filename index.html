@@ -123,8 +123,8 @@ select.btn { padding-right: 6px; max-width: 100%; }
 .num { font: 700 26px/1 var(--f-display); color: var(--accent-text); min-width: 22px; }
 .st { font: 600 17px var(--f-display); letter-spacing: .03em; text-transform: uppercase; }
 .sub { margin-left: auto; font: 400 12px var(--f-mono); color: var(--muted); text-align: right; }
-.kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 2px 10px; margin: 8px 0 0; font-size: 13px; }
-.kv dt { color: var(--muted); } .kv dd { margin: 0; font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.kv { display: grid; grid-template-columns: 102px minmax(0, 1fr); gap: 2px 8px; margin: 8px 0 0; font-size: 13px; }
+.kv dt { color: var(--muted); white-space: nowrap; } .kv dd { margin: 0; font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
 .kv dt.big { align-self: center; color: var(--ink); font-weight: 600; } .kv dd.big { font-size: 17px; font-weight: 700; color: var(--ink); }
 .gmv input { width: 7ch; text-align: right; font: inherit; padding: 2px 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); }
 .gmv .gmr { width: 22px; height: 20px; vertical-align: middle; }
@@ -239,7 +239,7 @@ td:first-child, th:first-child { padding-left: 0; }
   <header class="top">
     <div class="brandwrap">
       <div class="logo"><img src="logo.png" alt="Bear Metal 2046 bear head logo" width="56" height="60"></div>
-      <div class="brand">2046 Bend Simulator<sup class="ver" title="Release V1.0">V1.0</sup></div>
+      <div class="brand">2046 Bend Simulator<sup class="ver" title="Release V1.1">V1.1</sup></div>
       <div class="ptag" id="ptag" hidden><span id="ptagName"></span></div>
     </div>
     <label class="file btn primary" for="fileIn" style="cursor:pointer">Open STEP file</label>
