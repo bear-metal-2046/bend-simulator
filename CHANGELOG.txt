@@ -17,6 +17,8 @@ V1.1  2026-12-14
   - New line "Edge to bend line" right above X; the value was removed from the card title.
   - Gauge finger choices are now "G54 - Finger lower edge" and "G55 - Finger upper edge", as on the machine.
     The finger reading under the 3D view matches.
+  - X is no longer typed on the step card: it is set by the edge to bend line and the finger edge in use
+    (G54/G55), so it is shown as a reading. R can still be typed.
   - Label column widened so every label fits on one line.
   Files: engine.js, app.js, index.html, README.txt, CHANGELOG.txt (new)
 

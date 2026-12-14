@@ -396,11 +396,12 @@ function gaugeMove(st) {
   if (u && (u.d != null || uv != null)) return { d: u.d != null ? u.d : auto.d, v: uv != null ? uv : auto.v, user: true, auto };
   return Object.assign({ user: false, auto }, auto);
 }
-// Back gauge X and R for a step (mm, as BendCut reads them): the simulator's setting, or the operator's own typed on the step card
+// Back gauge X and R for a step (mm, as BendCut reads them). X always comes from the edge-to-bend-line distance and the finger
+// edge in use (G54/G55), so it is not typed on the step card; R is the simulator's setting or the operator's own typed value.
 function gaugeXR(st) {
   const b = st.b, ax = gaugeRead(b) + (S.cfg.machine.rOffset || 0), ar = gaugeHeight(b), u = bendTools(S.model.groups.length)[st.gid] || {};
-  const x = u.gx != null ? u.gx * IN : ax, r = u.gr != null ? u.gr * IN : ar;
-  return { x, r, ax, ar, dx: x - ax, dr: r - ar, user: u.gx != null || u.gr != null };
+  const x = ax, r = u.gr != null ? u.gr * IN : ar;
+  return { x, r, ax, ar, dx: 0, dr: r - ar, user: u.gr != null };
 }
 // before the stroke when the formed flange already sits in the fingers' path; otherwise from the pinch point at the set speed
 const moveBefore = st => !!(st.gauge && st.gauge.pFirst <= 0);
@@ -708,7 +709,7 @@ function stepHTML(st, label) {
       ${ev.length ? `<dt>Bend width</dt><dd>${(Math.round(ev.length / IN * 1e4) / 1e4).toFixed(2)}"</dd>` : ''}
       <dt>Gauge finger</dt><dd>${fSel}</dd>
       ${ed ? `<dt>Edge to bend line</dt><dd>${(Math.round(ed / IN * 1e4) / 1e4).toFixed(3)}"</dd>` : ''}
-      <dt>X</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gx" value="${(Math.round(xr.x / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge X, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dx) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gx" title="Back to the simulator's X ${(xr.ax / IN).toFixed(3)}&quot;" aria-label="Reset back gauge X">\u21ba</span>` : ''}${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>
+      <dt>X</dt><dd class="gmv">${(Math.round(xr.x / IN * 1000) / 1000).toFixed(3)}"${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>
       <dt>R</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gr" value="${(Math.round(xr.r / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge R, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dr) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gr" title="Back to the simulator's R ${(xr.ar / IN).toFixed(3)}&quot;" aria-label="Reset back gauge R">\u21ba</span>` : ''}</dd>
       <dt>Gauge move</dt><dd class="gmv"><label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="d" value="${mvs.d.toFixed(2)}" aria-label="Gauge move distance, inches, bend ${st.gid + 1}">"</label> at <label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="v" value="${mvs.v}" aria-label="Gauge move speed, inches per minute, bend ${st.gid + 1}"> in/min</label>${mvs.user ? ` <span class="mv gmr" role="button" tabindex="0" data-g="${st.gid}" title="Back to the simulator's setting (${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)" aria-label="Reset gauge move">\u21ba</span>` : ''}</dd>
       ${b.shift ? `<dt>Part position</dt><dd><b>Slide the part to the ${b.shift} end of the tooling</b> (by eye) so the flange already bent clears the die.</dd>` : ''}
