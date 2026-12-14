@@ -1,4 +1,12 @@
-Bear Metal Bend Trainer - self-hosting
+Bear Metal 2046 Bend Simulator - Release V1.0 (December 13, 2026)
+
+VERSION
+V1.0 is the first release the team shares with others. It includes the back gauge lower finger set 0.010" above the die
+top when it sits over the die (R 0.385" for that case). The version shows in small grey text after the title in the header.
+When you make a new release, change the label in index.html (search for "V1.0") and add a line here.
+  V1.0  2026-12-13  First shared release.
+
+SELF-HOSTING
 1. Unzip this folder anywhere.
 2. Serve it with any static web server, for example:  python3 -m http.server 8000
 3. Open http://localhost:8000
@@ -23,7 +31,7 @@ environment for reflections, soft shadows and ambient occlusion. Turn it off on 
 BACK GAUGE AXES (matches BendCut, https://9thaxis.com/bendcut/)
 X = die centre to the gauge's lower edge (sets the flange length). R = finger height, 0 = top of the lower finger level with the die top.
 Lower-edge bends: R centres the sheet on the lower finger ((finger depth + thickness) / 2, e.g. 0.219" for 0.0625" sheet). When X is
-less than half the die width the finger rests on the die top instead (R = finger depth, 0.375"). Side-to-side finger positions are by eye.
+less than half the die width the finger sits over the die instead, 0.010" above the die top (R = finger depth + 0.010", 0.385"). Side-to-side finger positions are by eye.
 
 MACHINE FRAME (from the team's T-SlotBase.stp)
 The collision check now includes the 1" bed plate under the T-slot base (9.25" deep) and the two 1" side

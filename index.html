@@ -222,18 +222,24 @@ td:first-child, th:first-child { padding-left: 0; }
 .brand { flex: none; }
 .ptag { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-left: 12px; border-left: 2px solid #3a3a36; }
 .ptag b { font: 600 11px/1 var(--f-display); letter-spacing: .12em; text-transform: uppercase; color: #9d9d94; flex: none; }
-.ptag span { font: 600 21px/1.1 var(--f-display); letter-spacing: .03em; color: var(--brand-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-@media (max-width: 1600px), (max-height: 900px) { .ptag span { font-size: 19px; } }
+.ptag span { font: 600 19px/1.1 var(--f-display); letter-spacing: .03em; color: var(--brand-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+@media (max-width: 1600px), (max-height: 900px) { .ptag span { font-size: 17px; } }
 .top select.btn { flex: none; width: auto; max-width: none; }
 #sampleSel { width: 7.6em; } #recentSel { width: 9.4em; }
 @supports (field-sizing: content) { #sampleSel, #recentSel { field-sizing: content; width: auto; } }
+/* Release V1.0 header: smaller title, small version after it; buttons keep their size and a long part name ends in "..." */
+.brand { font-size: 16px; }
+@media (max-width: 1600px), (max-height: 900px) { .brand { font-size: 13.5px; } }
+.brand .ver { font: 600 9.5px/1 var(--f-body); letter-spacing: .03em; color: #c9c9bf; margin-left: 5px; vertical-align: super; text-transform: none; }
+.top { min-width: 0; }
+.top > .btn, .top > select.btn { flex: none; white-space: nowrap; }
 </style>
 
 <div class="app">
   <header class="top">
     <div class="brandwrap">
       <div class="logo"><img src="logo.png" alt="Bear Metal 2046 bear head logo" width="56" height="60"></div>
-      <div class="brand">2046 - Bend Simulator</div>
+      <div class="brand">2046 Bend Simulator<sup class="ver" title="Release V1.0">V1.0</sup></div>
       <div class="ptag" id="ptag" hidden><span id="ptagName"></span></div>
     </div>
     <label class="file btn primary" for="fileIn" style="cursor:pointer">Open STEP file</label>
