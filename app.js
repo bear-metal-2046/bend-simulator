@@ -1105,12 +1105,16 @@ function getBrakeTransition(prevSt, st, unfold) {
     const stageY = Math.min(c0.y - 150, c1.y - 150, -clearY);
     const liftGap = 8;
     const flipArc = ang > 0.25 ? 28 : 0;
+    const foot = FOOT();
     const prevXR = gaugeXR(prevSt);
-    const prevEndY = prevSt.b.R + gaugeDY(prevSt, unfold ? 0 : 1) + prevXR.dx;
+    const prevFingers = (prevSt.b.fingers && prevSt.b.fingers.length ? prevSt.b.fingers : [0]).slice().sort((a, b) => a - b).map(fx => fx - tc0);
+    const prevBarX = prevFingers.length ? (prevFingers[0] + prevFingers[prevFingers.length - 1]) / 2 : -tc0;
+    const prevEndY = gaugeRead(prevSt.b) + foot + gaugeDY(prevSt, unfold ? 0 : 1) + prevXR.dx;
+    const prevEndContactY = prevEndY - (prevSt.b.fingerPos === 'toe' ? foot : 0);
     const prevEndZ = gaugeHeight(prevSt.b) + prevXR.dr;
     const prevTip = bp0.innerApexZ;
 
-    tr = { c0, c1, q0, q1, qMid, F1inv, stageY, liftGap, flipArc, prevEndY, prevEndZ, tc0, tc1, prevTip };
+    tr = { c0, c1, q0, q1, qMid, F1inv, stageY, liftGap, flipArc, prevEndY, prevEndContactY, prevEndZ, prevBarX, prevFingers, tc0, tc1, prevTip };
     S._transCache.set(key, tr);
   }
   return tr;
@@ -1227,21 +1231,43 @@ function gaugeHitAt(st, p) {
 }
 function gaugeStillHits(st) { const g = st.gauge; if (!g || !g.hitAt) return -1; for (let k = 0; k < g.hitAt.length; k++) if (gaugeHitAt(st, k / (g.hitAt.length - 1))) return k / (g.hitAt.length - 1); return -1; }
 function updateGauge(activeTr) {
-  const st = S.steps[S.stepIdx], al = $('gAlert'), R = st.b.R, xr = gaugeXR(st), dy = gaugeDY(st, S.p) + xr.dx, mv = gaugeMove(st);
+  const st = S.steps[S.stepIdx], al = $('gAlert'), foot = FOOT(), xr = gaugeXR(st), dy = gaugeDY(st, S.p) + xr.dx, mv = gaugeMove(st);
+  const yNow = gaugeRead(st.b) + foot + dy;
+  const zNow = gaugeHeight(st.b) + xr.dr;
+  const contactNow = yNow - (st.b.fingerPos === 'toe' ? foot : 0);
+  const fh = S.cfg.machine.fingerHeight || 9.525;
+  let contactY = contactNow;
+
   if (gaugeGroup) {
     if (activeTr && S.phase === 'trans' && S.transU < 1) {
-      const w = 1 - smooth5(S.transU);
-      const zNow = xr.dr;
-      gaugeGroup.position.x = (activeTr.tc1 - activeTr.tc0) * w;
-      gaugeGroup.position.y = dy + (activeTr.prevEndY - R - dy) * w;
-      gaugeGroup.position.z = zNow + (activeTr.prevEndZ - gaugeHeight(st.b) - zNow) * w;
-    } else {
+      // Finish backgauge positioning as the operator turns/flips the part, before sliding in
+      const w = 1 - smooth5((S.transU - 0.08) / 0.72);
       gaugeGroup.position.x = 0;
-      gaugeGroup.position.y = dy;
-      gaugeGroup.position.z = xr.dr;
+      gaugeGroup.position.y = yNow + (activeTr.prevEndY - yNow) * w;
+      gaugeGroup.position.z = zNow + (activeTr.prevEndZ - zNow) * w;
+      if (S.gaugeBarMesh) {
+        const bx = S.gaugeBarMesh.userData.targetX || 0;
+        S.gaugeBarMesh.position.x = bx + (activeTr.prevBarX - bx) * w;
+      }
+      const pf = activeTr.prevFingers || [];
+      (S.fingerGroups || []).forEach((fg, idx) => {
+        const tx = fg.userData.targetX || 0;
+        let sx = tx;
+        if (pf.length === S.fingerGroups.length) sx = pf[idx];
+        else if (pf.length) sx = pf.reduce((best, q) => Math.abs(q - tx) < Math.abs(best - tx) ? q : best, pf[0]);
+        fg.position.x = tx + (sx - tx) * w;
+      });
+      contactY = contactNow + (activeTr.prevEndContactY - contactNow) * w;
+    } else {
+      gaugeGroup.position.set(0, yNow, zNow);
+      if (S.gaugeBarMesh) S.gaugeBarMesh.position.x = S.gaugeBarMesh.userData.targetX || 0;
+      (S.fingerGroups || []).forEach(fg => { fg.position.x = fg.userData.targetX || 0; });
     }
   }
-  if (S.dimLine) S.dimLine.scale.y = Math.max(0.001, R + dy);
+  const zDim = (gaugeGroup ? gaugeGroup.position.z : zNow) + fh + 12;
+  if (S.dimLine) { S.dimLine.position.z = zDim; S.dimLine.scale.y = Math.max(0.001, contactY); }
+  if (S.dimZeroTick) S.dimZeroTick.position.z = zDim;
+  if (S.dimEndTick) S.dimEndTick.position.set(0, Math.max(0, contactY), zDim);
   const hit = gaugeHitAt(st, S.p);
   (S.fingerMats || []).forEach(mt => mt.color.set(hit ? 0xe5484d : 0xc7ccd1));
   if (!(mv.d > 0) && !hit) { al.hidden = true; return; }
@@ -1362,27 +1388,28 @@ function buildTools() {
     const fpoly = F.poly.map(q => [q[0], q[1] - H]);
     [-1, 1].forEach(sd => { const fm = addMesh(extrudeYZ(fpoly, F.xOut - F.xIn), 0xa3acb3, true); fm.material.transparent = true; fm.material.opacity = 0.5; fm.material.depthWrite = false; fm.position.x = sd * (F.xIn + F.xOut) / 2; S.frameMeshes = (S.frameMeshes || []); S.frameMeshes.push(fm); });
   }
-  gaugeGroup = new THREE.Group(); toolsGroup.add(gaugeGroup); S.fingerMats = [];
+  gaugeGroup = new THREE.Group(); toolsGroup.add(gaugeGroup); S.fingerMats = []; S.fingerGroups = []; S.gaugeBarMesh = null;
   const M = S.cfg.machine, half = (M.fingerWidth || 50.8) / 2, fh = M.fingerHeight, below = M.fingerBelow != null ? M.fingerBelow : 9.525, body = M.fingerBody || 76.2, foot = M.fingerFoot || 25.4, sw = (M.slotW || 31.78) / 2, sd = M.slotD || 29.2, rr = (fh + below) / 2, cz = (fh - below) / 2, R = b.R;
   const put = (mm, grp) => { toolsGroup.remove(mm); mm.material.side = THREE.DoubleSide; grp.add(mm); return mm; };
-  // gauge bar and carriage behind the fingers
-  put(addMesh(new THREE.BoxGeometry(260, 26, 50).translate(-tc, R + body + 13, 5), 0x66737d, true), gaugeGroup);
-  const yc = R + body - rr, arc = []; for (let i = 0; i <= 12; i++) { const a = -Math.PI / 2 + Math.PI * i / 12; arc.push([yc + rr * Math.cos(a), cz + rr * Math.sin(a)]); }
-  const blockPoly = [[R - foot, -below], [R + body - sd, -below], [R + body - sd, fh], [R, fh], [R, 0], [R - foot, 0]];
-  const tangPoly = [[R + body - sd, -below], [yc, -below]].concat(arc, [[yc, fh], [R + body - sd, fh]]);
-  (b.fingers.length ? b.fingers : [0]).forEach(fx => {
-    const fg = new THREE.Group(); fg.position.x = fx - tc; gaugeGroup.add(fg);
-    if (b.fingerPos === 'toe') { fg.position.y = foot; fg.position.z = gaugeHeight(b); }   // bottom position: the sheet touches the lower edge, the upper edge stands 1 in behind it
+  // Build the entire backgauge carriage in its own riser-datum frame (y = 0 at riser face, -foot at toe, z = 0 at lower ledge top)
+  const fSorted = (b.fingers.length ? b.fingers : [0]).slice().sort((a, c) => a - c);
+  const barX = fSorted.length ? (fSorted[0] + fSorted[fSorted.length - 1]) / 2 - tc : -tc;
+  const barMesh = put(addMesh(new THREE.BoxGeometry(260, 26, 50).translate(0, body + 13, 5), 0x66737d, true), gaugeGroup);
+  barMesh.position.x = barX; barMesh.userData.targetX = barX; S.gaugeBarMesh = barMesh;
+  const yc = body - rr, arc = []; for (let i = 0; i <= 12; i++) { const a = -Math.PI / 2 + Math.PI * i / 12; arc.push([yc + rr * Math.cos(a), cz + rr * Math.sin(a)]); }
+  const blockPoly = [[-foot, -below], [body - sd, -below], [body - sd, fh], [0, fh], [0, 0], [-foot, 0]];
+  const tangPoly = [[body - sd, -below], [yc, -below]].concat(arc, [[yc, fh], [body - sd, fh]]);
+  fSorted.forEach(fx => {
+    const fg = new THREE.Group(); fg.position.x = fx - tc; fg.userData.targetX = fx - tc; gaugeGroup.add(fg); S.fingerGroups.push(fg);
     const mk = (poly, w, x0) => { const mm = put(addMesh(extrudeYZ(poly, w).translate(x0, 0, 0), 0xc7ccd1, true), fg); S.fingerMats.push(mm.material); return mm; };
     mk(blockPoly, 2 * half, 0); const tw = half - sw; mk(tangPoly, tw, sw + tw / 2); mk(tangPoly, tw, -(sw + tw / 2));
     put(addMesh(new THREE.CylinderGeometry(3.97, 3.97, 2 * half + 6, 20).rotateZ(Math.PI / 2).translate(0, yc, cz), 0x2b3238, false), fg);   // 5/16 dowel pin
-    [-12.7, 12.7].forEach(hx => put(addMesh(new THREE.CylinderGeometry(3.2, 3.2, 0.6, 16).rotateX(Math.PI / 2).translate(hx, R - 12.7, 0.2), 0x20262b, false), fg));   // 1/4-20 tapped holes
+    [-12.7, 12.7].forEach(hx => put(addMesh(new THREE.CylinderGeometry(3.2, 3.2, 0.6, 16).rotateX(Math.PI / 2).translate(hx, -12.7, 0.2), 0x20262b, false), fg));   // 1/4-20 tapped holes
   });
-  // R dimension line on top of the fingers
-  const pts = [new THREE.Vector3(0, 0, fh + 9), new THREE.Vector3(0, R, fh + 9)];
-  const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, fh + 12), new THREE.Vector3(0, 1, fh + 12)]), new THREE.LineBasicMaterial({ color: C.accent })); toolsGroup.add(ln); S.dimLine = ln; S.dimR = R;
-  const tick = (y, grp) => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-8, y, fh + 12), new THREE.Vector3(8, y, fh + 12)]), new THREE.LineBasicMaterial({ color: C.accent })); (grp || toolsGroup).add(l); };
-  tick(0); tick(R, gaugeGroup);
+  // R dimension line on top of the fingers (updated dynamically in updateGauge)
+  const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0)]), new THREE.LineBasicMaterial({ color: C.accent })); toolsGroup.add(ln); S.dimLine = ln; S.dimR = R;
+  const mkTick = () => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-8, 0, 0), new THREE.Vector3(8, 0, 0)]), new THREE.LineBasicMaterial({ color: C.accent })); toolsGroup.add(l); return l; };
+  S.dimZeroTick = mkTick(); S.dimEndTick = mkTick();
   // die centre line marker on the bed
   const cl = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-L / 2 - 20, 0, 0.2), new THREE.Vector3(L / 2 + 20, 0, 0.2)]), new THREE.LineDashedMaterial({ color: C.accent, dashSize: 6, gapSize: 4 })); cl.computeLineDistances(); toolsGroup.add(cl);
 }
@@ -1627,15 +1654,15 @@ function renderSteps() {
   // gauge move typed for one step: only the simulation and the warnings change, the plan stays
   el.querySelectorAll('.gmi').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation()); x.addEventListener('keydown', ev => ev.stopPropagation());
     x.addEventListener('change', () => { const gid = +x.dataset.g, st = S.steps.find(q => q.gid === gid), cur = gaugeMove(st), v = Math.max(0, parseFloat(x.value) || 0);
-      const mv = { d: cur.d, vm: cur.v }; mv[x.dataset.k === 'v' ? 'vm' : 'd'] = v; setBendTool(gid, 'move', mv); renderSteps(); applyAll(); S.dirty = true; }); });
+      const mv = { d: cur.d, vm: cur.v }; mv[x.dataset.k === 'v' ? 'vm' : 'd'] = v; setBendTool(gid, 'move', mv); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; }); });
   el.querySelectorAll('.gxr').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation()); x.addEventListener('keydown', ev => ev.stopPropagation());
-    x.addEventListener('change', () => { const v = parseFloat(x.value); setBendTool(+x.dataset.g, x.dataset.k, isFinite(v) ? Math.max(0, v) : null); renderSteps(); applyAll(); S.dirty = true; }); });
-  el.querySelectorAll('.gxrr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, x.dataset.k, null); renderSteps(); applyAll(); S.dirty = true; };
+    x.addEventListener('change', () => { const v = parseFloat(x.value); setBendTool(+x.dataset.g, x.dataset.k, isFinite(v) ? Math.max(0, v) : null); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; }); });
+  el.querySelectorAll('.gxrr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, x.dataset.k, null); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; };
     x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   el.querySelectorAll('.bselr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); const gid = +x.dataset.g; setBendTool(gid, x.dataset.k, null);
       toolsKey = ''; recompute(false); const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); S.dirty = true; };
     x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
-  el.querySelectorAll('.gmr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, 'move', null); renderSteps(); applyAll(); S.dirty = true; };
+  el.querySelectorAll('.gmr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, 'move', null); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; };
     x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   // punch, die or finger edge picked for one bend: plan again with it (the other bends keep their automatic choice)
   el.querySelectorAll('.bsel').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation());
