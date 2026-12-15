@@ -6,7 +6,8 @@ import { GTAOPass } from './addons/postprocessing/GTAOPass.js';
 import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
-import { initBendcutTab } from './bendcuttab.js?v=6';
+import { initBendcutTab } from './bendcuttab.js?v=7';
+import { initHomeView, renderIsoThumb } from './hometab.js?v=7';
 import { renderInventory, applyLibrary } from './inventory.js';
 
 const SM = window.SM, $ = id => document.getElementById(id);
@@ -40,8 +41,8 @@ function mergeCfg(base, saved) {
 function loadCfg() { let s = null; try { s = JSON.parse(localStorage.getItem('titanBendCfg') || 'null'); } catch (e) {} const c = mergeCfg(SM.defaultConfig(), s), d = SM.defaultConfig().machine; if (c.machine.fingerWidth < 30 || c.machine.fingerHeight > 11) { c.machine.fingerWidth = d.fingerWidth; c.machine.fingerHeight = d.fingerHeight; } return c; }
 function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S.cfg)); } catch (e) {} }
 
-let drawingTab = null, bendcutTab = null;
-const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, u: 0, p: 0, phase: 'approach', transU: 1, transStage: null, speed: 1, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null };
+let drawingTab = null, bendcutTab = null, homeView = null;
+const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, u: 0, p: 0, phase: 'approach', transU: 1, transStage: null, speed: 1, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null, batch: [], activeBatchId: null };
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -404,14 +405,21 @@ async function openBuffer(u8, name, remember) {
       );
       if (mySeq !== openSeq) return;
       const ok = loadMesh(res.mesh, name, res.plan);
-      if (ok && remember) Recent.add(name, u8);
+      if (ok) {
+        upsertSingleActiveBatch(res.mesh, name, res.plan, u8);
+        if (remember) Recent.add(name, u8);
+      }
       return;
     }
     setStatus('Reading ' + name + ' and planning bends\u2026', null);
     await new Promise(r => setTimeout(r, 30));
     if (mySeq !== openSeq) return;
-    const ok = loadMesh(parseStep(u8), name, null);
-    if (ok && remember) Recent.add(name, u8);
+    const mesh = parseStep(u8);
+    const ok = loadMesh(mesh, name, null);
+    if (ok) {
+      upsertSingleActiveBatch(mesh, name, S.plan, u8);
+      if (remember) Recent.add(name, u8);
+    }
   } catch (e) {
     if (mySeq === openSeq) showError(e.message || String(e));
   }
@@ -459,10 +467,11 @@ function showError(msg) {
 }
 
 /* ---------------- model ---------------- */
-function loadMesh(mesh, name, precomputedPlan) {
+function loadMesh(mesh, name, precomputedPlan, batchId) {
   const model = SM.analyze(mesh, S.cfg);
   if (!model.ok) { showError(model.error); return false; }
   S.name = name; S.model = model; S.mesh0 = mesh;
+  if (batchId) S.activeBatchId = batchId;
   { const nm = String(name || '').replace(/\.(stp|step)$/i, ''); $('ptagName').textContent = nm; $('ptag').title = String(name || ''); $('ptag').hidden = !nm; }
   // FIRST field elements (GE-xxxxx files): 0.125" sheet with a 0.125" radius, made with the heavy duty punch and the 88 deg gooseneck
   model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(name || '').trim());
@@ -471,13 +480,253 @@ function loadMesh(mesh, name, precomputedPlan) {
     S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
     const mat = SM.matchMaterial(S.cfg, model.t, model);
     SM.buildKinematics(model, mat.k);
-    applyPlanResult(precomputedPlan, true);
+    applyPlanResult(clonePlan(precomputedPlan), true);
     $('loading').hidden = true;
   } else {
     recompute(true);
     $('loading').hidden = true;
   }
   return true;
+}
+
+/* ---------------- multi-part batch workspace ---------------- */
+let batchSeq = 0, batchBusy = false;
+function clonePlan(planData) {
+  return Object.assign({}, planData, {
+    steps: (planData.steps || []).map(st => Object.assign({}, st, {
+      formedBefore: new Set(st.formedBefore || []),
+    })),
+  });
+}
+function updateHomeBtn() {
+  const b = $('homeBtn');
+  if (b) b.textContent = S.batch.length ? `Parts (${S.batch.length})` : 'Parts';
+}
+function computeFoldedDims(mesh, model) {
+  const pos = mesh.pos;
+  if (!pos || !pos.length) return null;
+  const up = new THREE.Vector3(...(model.up || [0, 0, 1])).normalize();
+  const q = new THREE.Quaternion().setFromUnitVectors(up, new THREE.Vector3(0, 0, 1));
+  const box = new THREE.Box3(), v = new THREE.Vector3();
+  for (let i = 0; i < pos.length; i += 3) {
+    v.set(pos[i], pos[i + 1], pos[i + 2]).applyQuaternion(q);
+    box.expandByPoint(v);
+  }
+  const sz = box.getSize(new THREE.Vector3());
+  return [sz.x, sz.y, sz.z];
+}
+function syncBatchItem(item, mesh, model, plan) {
+  const flat = SM.flatInfo(model);
+  const steps = plan.steps || [];
+  const punches = [...new Set(steps.map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.name).filter(Boolean))];
+  const dies = [...new Set(steps.map(st => st.eval && st.eval.die && st.eval.die.name).filter(Boolean))];
+  item.status = 'done';
+  item.progress = 100;
+  item.progressText = '';
+  item.error = null;
+  item.stale = false;
+  item.mesh = mesh;
+  item.model = model;
+  item.plan = clonePlan(plan);
+  item.dims = computeFoldedDims(mesh, model);
+  item.flatSize = flat ? [flat.width, flat.height] : null;
+  item.thicknessMm = model.t;
+  item.bendsCount = model.groups ? model.groups.length : steps.length;
+  item.blockedCount = steps.filter(st => !(st.eval && st.eval.ok)).length;
+  item.hasGaugeRetract = steps.some(st => !!st.gauge);
+  item.toolChanges = plan.toolChanges || 0;
+  item.punchesUsed = punches.map(n => n.replace(/\s+Punch\b/i, ''));
+  item.diesUsed = dies.map(n => n.replace(/^Acute Die /, 'Acute ').replace(/\s+Die\b/i, ''));
+  item.needsFallbackPunch = steps.some(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.fallback);
+  if (!item.thumbUrl) item.thumbUrl = renderIsoThumb(THREE, mesh, model);
+}
+function upsertSingleActiveBatch(mesh, name, plan, u8) {
+  let item = S.batch.find(x => x.name === name);
+  if (!item) {
+    item = { id: 'p_' + (++batchSeq), name, addedAt: Date.now(), u8: u8 ? u8.slice() : null, qty: 1, thumbUrl: null };
+    S.batch.unshift(item);
+  } else if (u8) {
+    item.u8 = u8.slice();
+  }
+  const model = SM.analyze(mesh, S.cfg);
+  if (model.ok) {
+    model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(name || '').trim());
+    SM.buildKinematics(model, SM.matchMaterial(S.cfg, model.t, model).k);
+    syncBatchItem(item, mesh, model, plan);
+  }
+  S.activeBatchId = item.id;
+  updateHomeBtn();
+  if (homeView) homeView.render();
+  return item;
+}
+function markOtherBatchStale() {
+  for (const item of S.batch) {
+    if (item.id !== S.activeBatchId && item.plan) item.stale = true;
+  }
+  if (homeView) homeView.render();
+}
+async function processOneBatchItem(item) {
+  item.status = 'processing';
+  item.progress = 5;
+  item.progressText = 'Parsing STEP geometry\u2026';
+  item.error = null;
+  if (homeView) homeView.render();
+
+  try {
+    const cfgSend = Object.assign({}, S.cfg, { stepOverrides: readPartOverrides(item.name) });
+    if (cfgSend.punches) cfgSend.punches.forEach(p => { p.reliefBack = cfgSend.gooseRelief === 'back'; });
+
+    let mesh = item.mesh, plan = null;
+    if (S.occt && S.occt.worker && !mesh) {
+      const bufCopy = item.u8.slice().buffer;
+      const btRec = readTools()[partKey(item.name)] || null;
+      const res = await SimWorker.openStep(
+        { buffer: bufCopy, name: item.name, partKey: partKey(item.name), cfg: cfgSend, savedOrderRec: savedOrderRec(item.name), savedBendToolsRec: btRec },
+        [bufCopy],
+        (pct, text) => {
+          item.progress = pct != null ? pct : item.progress;
+          item.progressText = text || item.progressText;
+          if (homeView && homeView.updateProgress) homeView.updateProgress(item);
+        }
+      );
+      mesh = res.mesh;
+      plan = res.plan;
+    } else if (S.occt && S.occt.worker && mesh) {
+      const modelTmp = SM.analyze(mesh, cfgSend);
+      if (!modelTmp.ok) throw new Error(modelTmp.error || 'Could not analyze STEP.');
+      modelTmp.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
+      SM.buildKinematics(modelTmp, SM.matchMaterial(cfgSend, modelTmp.t, modelTmp).k);
+      const btRec = readTools()[partKey(item.name)] || null;
+      if (btRec && btRec.n === modelTmp.groups.length && btRec.tools) cfgSend.bendTools = btRec.tools;
+      const ordRec = savedOrderRec(item.name);
+      const so = (ordRec.own && ordRec.own.n === modelTmp.groups.length) ? (ordRec.own.off ? null : ordRec.own.order)
+        : (ordRec.proven && ordRec.proven.n === modelTmp.groups.length ? ordRec.proven.order : null);
+      const res = (modelTmp.groups.length > 7 && !so && EvalPool.canUse())
+        ? await SimWorker.replanParallel(mesh, item.name, partKey(item.name), cfgSend, ordRec, modelTmp.groups.length, (pct, text) => {
+            item.progress = pct != null ? pct : item.progress;
+            item.progressText = text || item.progressText;
+            if (homeView && homeView.updateProgress) homeView.updateProgress(item);
+          })
+        : await SimWorker.replan(
+            { name: item.name, partKey: partKey(item.name), mesh, cfg: cfgSend, savedOrderRec: ordRec, fixedOrder: so },
+            (pct, text) => {
+              item.progress = pct != null ? pct : item.progress;
+              item.progressText = text || item.progressText;
+              if (homeView && homeView.updateProgress) homeView.updateProgress(item);
+            }
+          );
+      plan = res.plan;
+    } else {
+      await new Promise(r => setTimeout(r, 20));
+      if (!mesh) mesh = parseStep(item.u8);
+      const modelTmp = SM.analyze(mesh, cfgSend);
+      if (!modelTmp.ok) throw new Error(modelTmp.error || 'Could not unfold STEP.');
+      modelTmp.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
+      SM.buildKinematics(modelTmp, SM.matchMaterial(cfgSend, modelTmp.t, modelTmp).k);
+      const btRec = readTools()[partKey(item.name)] || null;
+      if (btRec && btRec.n === modelTmp.groups.length && btRec.tools) cfgSend.bendTools = btRec.tools;
+      plan = SM.planSequence(modelTmp, cfgSend, null, null);
+    }
+
+    const model = SM.analyze(mesh, cfgSend);
+    if (!model.ok) throw new Error(model.error || 'Could not analyze STEP.');
+    model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
+    SM.buildKinematics(model, SM.matchMaterial(cfgSend, model.t, model).k);
+    syncBatchItem(item, mesh, model, plan);
+    if (item.id === S.activeBatchId && S.name === item.name && (!homeView || !homeView.isOpen())) {
+      loadMesh(item.mesh, item.name, item.plan, item.id);
+    }
+  } catch (err) {
+    item.status = 'error';
+    item.error = err && err.message ? err.message : String(err);
+    item.progress = 0;
+  }
+  if (homeView) homeView.render();
+}
+async function processBatchQueue() {
+  if (batchBusy) return;
+  batchBusy = true;
+  try {
+    while (true) {
+      const next = S.batch.find(x => x.status === 'queued');
+      if (!next) break;
+      await processOneBatchItem(next);
+    }
+  } finally {
+    batchBusy = false;
+  }
+}
+async function queueStepFiles(files, opts) {
+  const valid = (files || []).filter(f => /\.(step|stp)$/i.test(f.name));
+  if (!valid.length) {
+    showError('No STEP files found. Choose .step or .stp exports of folded solid parts.');
+    return;
+  }
+  if (valid.length === 1 && !(opts && opts.stayHome) && (!homeView || !homeView.isOpen())) {
+    const u8 = new Uint8Array(await valid[0].arrayBuffer());
+    openBuffer(u8, valid[0].name, true);
+    return;
+  }
+  if (homeView) homeView.setOpen(true);
+  for (const f of valid) {
+    const u8 = new Uint8Array(await f.arrayBuffer());
+    Recent.add(f.name, u8);
+    const existing = S.batch.find(x => x.name === f.name);
+    if (existing) {
+      existing.u8 = u8;
+      existing.mesh = null;
+      existing.model = null;
+      existing.plan = null;
+      existing.thumbUrl = null;
+      existing.addedAt = Date.now();
+      existing.status = 'queued';
+      existing.progress = 0;
+      existing.progressText = 'Queued';
+    } else {
+      S.batch.push({ id: 'p_' + (++batchSeq), name: f.name, addedAt: Date.now(), u8, qty: 1, status: 'queued', progress: 0, progressText: 'Queued', thumbUrl: null });
+    }
+  }
+  updateHomeBtn();
+  if (homeView) homeView.render();
+  processBatchQueue();
+}
+async function loadSampleBatch() {
+  if (homeView) homeView.setOpen(true);
+  for (const s of SAMPLES) {
+    const nm = s.file.split('/').pop();
+    if (S.batch.some(x => x.name === nm)) continue;
+    try {
+      const r = await fetch(s.file);
+      if (!r.ok) continue;
+      const u8 = new Uint8Array(await r.arrayBuffer());
+      S.batch.push({ id: 'p_' + (++batchSeq), name: nm, addedAt: Date.now(), u8, qty: 1, status: 'queued', progress: 0, progressText: 'Queued', thumbUrl: null });
+    } catch (_) {}
+  }
+  updateHomeBtn();
+  if (homeView) homeView.render();
+  processBatchQueue();
+}
+function openBatchPart(id, targetTab) {
+  const item = S.batch.find(x => x.id === id);
+  if (!item || !item.mesh || !item.plan) return;
+  if (homeView) homeView.setOpen(false);
+  resize();
+  if (item.stale) {
+    S.activeBatchId = item.id;
+    S.name = item.name;
+    S.mesh0 = item.mesh;
+    S.model = SM.analyze(item.mesh, S.cfg);
+    if (S.model.ok) {
+      S.model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
+      { const nm = String(item.name || '').replace(/\.(stp|step)$/i, ''); $('ptagName').textContent = nm; $('ptag').title = String(item.name || ''); $('ptag').hidden = !nm; }
+      buildGeometry();
+      recompute(true);
+    }
+  } else {
+    loadMesh(item.mesh, item.name, item.plan, item.id);
+  }
+  if (bendcutTab && bendcutTab.setQuantity) bendcutTab.setQuantity(item.qty || 1);
+  if (targetTab) selectTab(targetTab);
 }
 /* Bend order chosen by the shop. PROVEN_ORDERS ships with the site (orders the team has run on the brake);
  * an order set with the arrows on the Steps tab is saved per part name in this browser and wins over both. */
@@ -547,7 +796,12 @@ function applyPlanResult(planData, fresh) {
   if (!fresh) S.u = clamp(S.u || 0, 0, S.steps.length);
   S._transCache = new Map();
   S._brakePoseKey = '';
+  if (S.activeBatchId) {
+    const curItem = S.batch.find(x => x.id === S.activeBatchId);
+    if (curItem && curItem.name === S.name && S.mesh0) syncBatchItem(curItem, S.mesh0, S.model, S.plan);
+  }
   renderSteps(); renderTimeline(); renderSetup(); applyAll(); updateBar();
+  if (homeView) homeView.render();
   if (drawingTab) drawingTab.invalidate();
   if (bendcutTab) bendcutTab.invalidate();
 }
@@ -1448,18 +1702,18 @@ function renderSetup() {
    <textarea id="expTxt" hidden rows="8" style="width:100%;font:12px var(--f-mono);background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px"></textarea>
    <p class="foot">Estimates only. Force uses the air-bend formula 1.42 \u00d7 strength \u00d7 t\u00b2 \u00d7 length \u00f7 V. Punch depth is geometric and ignores springback. Settings are saved in this browser only.</p></div>`;
   renderInventory($('invBox'), { S, SM, $, parseStep, punchSVG, dieSVG, download: downloadText,
-    changed: full => { saveCfg(); toolsKey = ''; if (S.model) recompute(false); S.dirty = true; if (full) renderSetup(); } });
+    changed: full => { saveCfg(); toolsKey = ''; markOtherBatchStale(); if (S.model) recompute(false); S.dirty = true; if (full) renderSetup(); } });
   const g = id => parseFloat($(id).value);
   $('apply').onclick = () => {
     c.materials.forEach((m, i) => { m.radius = g('mr' + i) * IN; m.k = g('mk' + i); m.die = $('md' + i).value; m.springback = g('ms' + i) || 0; });
     c.uts = g('uts'); c.machine.bendSec = g('bsec') > 0 ? g('bsec') : 2; c.machine.tonLimit = g('tl'); c.machine.rMax = g('rmax') * IN; c.machine.rOffset = (g('roff') || 0) * IN; c.machine.fingerWidth = g('fwid') * IN; c.machine.fingerDieGap = Math.max(0, g('fdg') || 0) * IN; c.machine.fingerLift = Math.max(0, g('flift') || 0) * IN; c.machine.handlesDown = $('hdl').value === 'down'; c.machine.gaugeMargin = Math.max(0, g('gmar')) * IN; c.machine.tableHalf = Math.max(0.2, g('thalf')) * IN;
     c.usePlanned = $('planned').checked; c.plannedV3 = true; c.stackGapMax = Math.max(0, parseFloat($('sgap').value) || 0); c.stackShortMax = 2 * Math.max(0, parseFloat($('sshort').value) || 0); c.shortV = 3; c.punchV = 3; c.machV = 2; c.dieV = 3;
     c.gooseRelief = $('grel').value;
-    saveCfg(); toolsKey = ''; if (S.model) recompute(false); S.dirty = true;
+    saveCfg(); toolsKey = ''; markOtherBatchStale(); if (S.model) recompute(false); S.dirty = true;
   };
-  $('reset').onclick = () => { S.cfg = SM.defaultConfig(); saveCfg(); toolsKey = ''; if (S.model) recompute(false); else renderSetup(); };
+  $('reset').onclick = () => { S.cfg = SM.defaultConfig(); saveCfg(); toolsKey = ''; markOtherBatchStale(); if (S.model) recompute(false); else renderSetup(); };
   $('exp').onclick = () => { const t = $('expTxt'); t.hidden = false; t.value = JSON.stringify(S.cfg, null, 1); t.select(); };
-  $('imp').onclick = () => { const t = $('expTxt'); if (t.hidden) { t.hidden = false; t.value = ''; t.placeholder = 'Paste settings text here, then press Load settings text again.'; return; } try { S.cfg = mergeCfg(SM.defaultConfig(), JSON.parse(t.value)); saveCfg(); toolsKey = ''; if (S.model) recompute(false); else renderSetup(); } catch (e) { t.value = 'Could not read that text: ' + e.message; } };
+  $('imp').onclick = () => { const t = $('expTxt'); if (t.hidden) { t.hidden = false; t.value = ''; t.placeholder = 'Paste settings text here, then press Load settings text again.'; return; } try { S.cfg = mergeCfg(SM.defaultConfig(), JSON.parse(t.value)); saveCfg(); toolsKey = ''; markOtherBatchStale(); if (S.model) recompute(false); else renderSetup(); } catch (e) { t.value = 'Could not read that text: ' + e.message; } };
 }
 
 
@@ -1504,7 +1758,55 @@ function captureBendcutThumb() {
   }
 }
 drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSides(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); } } });
-bendcutTab = initBendcutTab({ SM, S, $, getFlip: () => (drawingTab ? drawingTab.flip() : true), captureThumb: captureBendcutThumb, download: downloadText });
+bendcutTab = initBendcutTab({
+  SM,
+  S,
+  $,
+  getFlip: () => (drawingTab ? drawingTab.flip() : true),
+  captureThumb: captureBendcutThumb,
+  download: downloadText,
+  onQtyChange: (q) => {
+    const cur = S.batch && S.batch.find(x => x.id === S.activeBatchId);
+    if (cur) { cur.qty = q; if (homeView) homeView.render(); }
+  },
+});
+homeView = initHomeView({
+  SM,
+  Drawing: window.Drawing,
+  BendcutExport: window.BendcutExport,
+  THREE,
+  S,
+  $,
+  getFlip: () => (drawingTab ? drawingTab.flip() : true),
+  downloadBlob,
+  onOpenPart: (id, tab) => openBatchPart(id, tab),
+  onQueueFiles: (files, opts) => { if (S.occt) queueStepFiles(files, opts); },
+  onLoadSamples: () => { if (S.occt) loadSampleBatch(); },
+  onRemovePart: (id) => {
+    S.batch = S.batch.filter(x => x.id !== id);
+    if (S.activeBatchId === id) S.activeBatchId = null;
+    updateHomeBtn();
+    homeView.render();
+  },
+  onClearAll: () => {
+    S.batch = [];
+    S.activeBatchId = null;
+    updateHomeBtn();
+    homeView.render();
+  },
+  onReplanAll: () => {
+    S.batch.forEach(x => { if (x.u8 || x.mesh) { x.status = 'queued'; x.stale = false; x.progress = 0; x.progressText = 'Queued for re-plan\u2026'; } });
+    homeView.render();
+    processBatchQueue();
+  },
+  onBackToSim: () => { resize(); },
+});
+if ($('homeBtn')) $('homeBtn').onclick = () => {
+  const next = !homeView.isOpen();
+  if (next) S.playing = false;
+  homeView.setOpen(next);
+  if (!next) resize();
+};
 $('aFlip').onclick = () => { if (drawingTab && S.model) drawingTab.toggleFlip(); };
 function selectTab(n) { for (const t of ['Steps', 'Drawing', 'Bendcut', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); if (n === 'Bendcut' && bendcutTab) bendcutTab.show(); }
 ['Steps', 'Drawing', 'Bendcut', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
@@ -1555,7 +1857,7 @@ if ($('speedSel')) $('speedSel').addEventListener('change', e => { S.speed = par
     });
   }
 }
-addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
+addEventListener('keydown', e => { if (homeView && homeView.isOpen()) return; if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
 
 /* file input, default part, drag and drop */
 // sample parts in samples/ for anyone without their own STEP files; the first one opens when the simulator starts
@@ -1569,10 +1871,15 @@ const SAMPLES = [
 const DEFAULT_PART = { file: SAMPLES[0].file, name: SAMPLES[0].file.split('/').pop() };
 { const sel = $('sampleSel'); if (sel) { sel.innerHTML = '<option value="">Sample parts</option>' + SAMPLES.map((x, i) => `<option value="${i}">${x.label}</option>`).join('');
   sel.addEventListener('change', () => { const x = SAMPLES[+sel.value]; sel.value = ''; if (!x || !S.occt) return;
+    if (homeView && homeView.isOpen()) homeView.setOpen(false);
     setStatus('Loading sample ' + x.label + '\u2026');
     fetch(x.file).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }).then(buf => openBuffer(new Uint8Array(buf), x.file.split('/').pop())).catch(e => showError('Could not load the sample part (' + e.message + ').')); }); } }
-$('fileIn').addEventListener('change', async e => { const f = e.target.files[0]; if (f && S.occt) { openBuffer(new Uint8Array(await f.arrayBuffer()), f.name, true); } e.target.value = ''; });
-$('recentSel').addEventListener('change', () => { const r = Recent.get(+$('recentSel').value); $('recentSel').value = ''; if (r && S.occt) openBuffer(r.data.slice(), r.name, true); });
+$('fileIn').addEventListener('change', async e => {
+  const fs = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (fs.length && S.occt) await queueStepFiles(fs, {});
+});
+$('recentSel').addEventListener('change', () => { const r = Recent.get(+$('recentSel').value); $('recentSel').value = ''; if (r && S.occt) { if (homeView && homeView.isOpen()) homeView.setOpen(false); openBuffer(r.data.slice(), r.name, true); } });
 /* drag and drop anywhere on the page */
 let dragN = 0;
 const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
@@ -1583,14 +1890,20 @@ addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault()
 addEventListener('dragend', dropOff);
 addEventListener('drop', async e => {
   if (!hasFiles(e)) return; e.preventDefault(); dropOff();
-  const fs = Array.from(e.dataTransfer.files), f = fs.find(x => /\.(step|stp)$/i.test(x.name));
-  if (!f) { showError('That file is not a STEP file. Drop a .step or .stp export of the folded part.'); return; }
-  if (S.occt) openBuffer(new Uint8Array(await f.arrayBuffer()), f.name, true);
+  const fs = Array.from(e.dataTransfer.files).filter(x => /\.(step|stp)$/i.test(x.name));
+  if (!fs.length) { showError('That file is not a STEP file. Drop a .step or .stp export of the folded part.'); return; }
+  if (S.occt) await queueStepFiles(fs, {});
 });
 
+async function downloadBlob(name, blob) {
+  try {
+    const dl = window.claude && await window.claude.use('downloads');
+    if (dl) { await dl.save({ filename: name, data: new Uint8Array(await blob.arrayBuffer()) }); return; }
+  } catch (e) { if (e && e.code === 'declined') return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
 async function downloadText(name, text) {
-  try { const dl = window.claude && await window.claude.use('downloads'); if (dl) { await dl.save({ filename: name, data: new TextEncoder().encode(text) }); return; } } catch (e) { if (e && e.code === 'declined') return; }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' })); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  return downloadBlob(name, new Blob([text], { type: 'application/json' }));
 }
 // a tools.json next to index.html (the team's website copy) is everyone's tool library, unless this browser has newer edits
 const libReady = fetch('tools.json', { cache: 'no-cache' }).then(r => r.ok ? r.json() : null).then(lib => {

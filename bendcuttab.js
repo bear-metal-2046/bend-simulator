@@ -1,5 +1,5 @@
 /* Bendcut export tab: compiles the current simulator model & tooling plan into .bendcut-part v2. */
-export function initBendcutTab({ SM, S, $, getFlip, captureThumb, download }) {
+export function initBendcutTab({ SM, S, $, getFlip, captureThumb, download, onQtyChange }) {
   const pane = $('paneBendcut');
   const BC = window.BendcutExport;
   const D = window.Drawing;
@@ -164,6 +164,7 @@ export function initBendcutTab({ SM, S, $, getFlip, captureThumb, download }) {
     $('bcQty').addEventListener('input', (e) => {
       const q = parseInt(e.target.value, 10);
       opts.quantity = Number.isFinite(q) && q >= 1 ? q : 1;
+      if (onQtyChange) onQtyChange(opts.quantity);
       scheduleRefresh();
     });
     $('bcNote').addEventListener('input', (e) => { opts.note = e.target.value; scheduleRefresh(); });
@@ -196,6 +197,12 @@ export function initBendcutTab({ SM, S, $, getFlip, captureThumb, download }) {
 
   return {
     invalidate() {
+      dirty = true;
+      lastBuild = null;
+      if (!pane.hidden) render();
+    },
+    setQuantity(q) {
+      opts.quantity = Number.isFinite(Number(q)) && Number(q) >= 1 ? Math.round(Number(q)) : 1;
       dirty = true;
       lastBuild = null;
       if (!pane.hidden) render();
