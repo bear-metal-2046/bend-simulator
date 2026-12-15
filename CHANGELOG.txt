@@ -1,6 +1,18 @@
 Bear Metal 2046 Bend Simulator - CHANGELOG
 Newest release first. Each release lists what changed and which files were updated.
 
+V1.1.1  2026-12-15
+  Fixes (found on HBSS_Plate9)
+  - A bend line cut into pieces by slots or holes along it was read as only its first short piece (0.15" on
+    Plate9). The other pieces were left out, so the bend looked tiny, the part was slid to one end of the
+    tooling and the punch missed the bend line. Now every piece of the bend line counts as one bend, full width.
+  - Back gauge fingers stay within the machine's reach: the inner sides of the two fingers are at most 19.5"
+    apart, centred on the machine (middle of the die). Setting: machine.gaugeSpread.
+  - Tool stacks: a stack with a gap between pieces is used only when no gap-free stack of the pieces on hand
+    covers the bend (Plate9: 16" + 8" + 1" = 25.00" instead of 16" + 8" with a 1/4" gap).
+  Plans for the five sample parts are unchanged.
+  Files: engine.js, CHANGELOG.txt
+
 V1.1  2026-12-14
   Faster
   - Bend planning is about 2 to 3 times faster on normal parts and up to 7 times faster on big parts
