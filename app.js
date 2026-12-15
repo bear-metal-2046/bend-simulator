@@ -6,6 +6,7 @@ import { GTAOPass } from './addons/postprocessing/GTAOPass.js';
 import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
+import { initBendcutTab } from './bendcuttab.js?v=6';
 import { renderInventory, applyLibrary } from './inventory.js';
 
 const SM = window.SM, $ = id => document.getElementById(id);
@@ -39,8 +40,8 @@ function mergeCfg(base, saved) {
 function loadCfg() { let s = null; try { s = JSON.parse(localStorage.getItem('titanBendCfg') || 'null'); } catch (e) {} const c = mergeCfg(SM.defaultConfig(), s), d = SM.defaultConfig().machine; if (c.machine.fingerWidth < 30 || c.machine.fingerHeight > 11) { c.machine.fingerWidth = d.fingerWidth; c.machine.fingerHeight = d.fingerHeight; } return c; }
 function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S.cfg)); } catch (e) {} }
 
-let drawingTab = null;
-const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null };
+let drawingTab = null, bendcutTab = null;
+const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, u: 0, p: 0, phase: 'approach', transU: 1, transStage: null, speed: 1, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null };
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -112,6 +113,29 @@ function readTheme() {
   grid.material.color.set(dark ? 0x3a4852 : 0xb7c1c8);
   $('legend').innerHTML = `<span><i style="background:#${C.base.getHexString()}"></i>Base (fixed)</span><span><i style="background:#${C.flat.getHexString()}"></i>Flange</span><span><i style="background:#${C.accent.getHexString()}"></i>Active bend</span><span><i style="background:#${C.aSide.getHexString()}"></i>A side</span>`;
 }
+{
+  try {
+    const saved = localStorage.getItem('bmTheme');
+    if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
+  } catch (e) {}
+  const btn = $('themeBtn');
+  if (btn) {
+    const sync = () => {
+      const cur = document.documentElement.dataset.theme || 'auto';
+      btn.textContent = cur === 'dark' ? 'Dark' : cur === 'light' ? 'Light' : 'Auto';
+      btn.setAttribute('aria-label', 'Theme: ' + btn.textContent + ' (click to switch)');
+    };
+    sync();
+    btn.addEventListener('click', () => {
+      const cur = document.documentElement.dataset.theme || 'auto';
+      const next = cur === 'auto' ? 'dark' : cur === 'dark' ? 'light' : 'auto';
+      if (next === 'auto') delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = next;
+      try { localStorage.setItem('bmTheme', next); } catch (e) {}
+      sync();
+    });
+  }
+}
 function resize() {
   const w = vp.clientWidth, h = Math.max(vp.clientHeight, 200);
   renderer.setSize(w, h, false); renderer.domElement.style.width = '100%'; renderer.domElement.style.height = '100%';
@@ -122,8 +146,227 @@ new ResizeObserver(resize).observe(vp);
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { readTheme(); S.dirty = true; });
 new MutationObserver(() => { readTheme(); S.dirty = true; }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
-/* ---------------- STEP loading ---------------- */
+/* ---------------- STEP loading & background planner worker ---------------- */
+const EvalPool = (() => {
+  let pool = null, seq = 0, failed = false;
+  const maxW = () => Math.min(4, Math.max(2, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2));
+  function ensure() {
+    if (failed || typeof Worker === 'undefined') return null;
+    if (pool) return pool;
+    try {
+      const nW = maxW();
+      pool = Array.from({ length: nW }, () => {
+        const w = new Worker('./eval-worker.js?v=6');
+        const pending = new Map();
+        w.onmessage = (ev) => {
+          const msg = ev.data || {}, j = pending.get(msg.id);
+          if (!j) return;
+          pending.delete(msg.id);
+          if (msg.type === 'error') j.reject(new Error(msg.error || 'EvalWorker error'));
+          else j.resolve(msg);
+        };
+        w.onerror = (err) => {
+          const e = new Error(err && err.message ? err.message : 'EvalWorker error');
+          for (const [, j] of pending) j.reject(e);
+          pending.clear();
+          failed = true;
+        };
+        return { w, pending };
+      });
+      return pool;
+    } catch (e) {
+      failed = true;
+      pool = null;
+      return null;
+    }
+  }
+  function rpc(slot, payload) {
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      slot.pending.set(id, { resolve, reject });
+      slot.w.postMessage(Object.assign({ id }, payload));
+    });
+  }
+  async function setModelAll(mesh, name, partKey, cfg) {
+    const p = ensure(); if (!p) throw new Error('EvalPool unavailable');
+    await Promise.all(p.map(slot => rpc(slot, { type: 'setModel', mesh, name, partKey, cfg })));
+    return p;
+  }
+  async function runParallelBeam(mesh, name, partKey, cfg, fixedOrder, onProgress) {
+    const p = await setModelAll(mesh, name, partKey, cfg);
+    const W = p.length;
+    const n = SM.analyze(mesh, cfg).groups.length;
+    const giBuckets = Array.from({ length: W }, () => []);
+    for (let gi = 0; gi < n; gi++) giBuckets[gi % W].push(gi);
+    const initRes = await Promise.all(giBuckets.map((giList, wi) => giList.length ? rpc(p[wi], { type: 'beamInit', giList, cfg, name, partKey, mesh }) : { stacks: [] }));
+    const stackSeen = new Set(), stacks = [];
+    for (const r of initRes) for (const st of (r.stacks || [])) {
+      const k = st.parts.join('+');
+      if (!stackSeen.has(k)) { stackSeen.add(k); stacks.push(st); }
+    }
+    stacks.sort((a, b) => a.length - b.length);
+    const keyStacks = new Map();
+    let beam = [{ S: 0, last: -1, key: null, cost: 0, order: [], evs: [] }];
+    for (let step = 0; step < n; step++) {
+      const slices = Array.from({ length: W }, () => []);
+      if (beam.length === 1 && n >= W) {
+        for (let wi = 0; wi < W; wi++) if (giBuckets[wi].length) slices[wi].push({ S: beam[0].S, last: beam[0].last, key: beam[0].key, cost: beam[0].cost, bIdx: 0, giList: giBuckets[wi] });
+      } else {
+        beam.forEach((b, bIdx) => { slices[bIdx % W].push({ S: b.S, last: b.last, key: b.key, cost: b.cost, bIdx }); });
+      }
+      const activeKeys = [...new Set(beam.map(b => b.key).filter(Boolean))];
+      const keyArr = activeKeys.filter(k => keyStacks.has(k)).map(k => [k, keyStacks.get(k)]);
+      const stepRes = await Promise.all(slices.map((sl, wi) => sl.length ? rpc(p[wi], { type: 'beamStep', beamSlice: sl, stacks, keyStacksArr: keyArr, fixedOrder, cfg, name, partKey, mesh }) : { cands: [], keyStacks: [] }));
+      for (const r of stepRes) for (const [k, v] of (r.keyStacks || [])) keyStacks.set(k, v);
+      const nxt = new Map();
+      for (const r of stepRes) for (const c of (r.cands || [])) {
+        const prev = beam[c.bIdx], k = c.S * 64 + c.last + '|' + c.key;
+        if (!nxt.has(k) || nxt.get(k).cost > c.cost) {
+          nxt.set(k, { S: c.S, last: c.last, key: c.key, cost: c.cost, order: prev.order.concat(c.gi), evs: prev.evs.concat([c.ev]) });
+        }
+      }
+      beam = [...nxt.values()].sort((a, b) => a.cost - b.cost).slice(0, 8);
+      if (onProgress) onProgress(Math.round(45 + ((step + 1) / n) * 50), `Planning bend sequence (${Math.round(((step + 1) / n) * 100)}%)…`);
+    }
+    const win = beam[0];
+    const fin = await rpc(p[0], { type: 'finishBeam', order: win.order, evs: win.evs, cost: win.cost, cfg, name, partKey, mesh });
+    return fin.plan;
+  }
+  async function runExtrasParallel(plan, extras, mesh, name, partKey, cfg) {
+    if (!extras || (!extras.gooseTry.length && !extras.needPlanned)) return plan;
+    const p = await setModelAll(mesh, name, partKey, cfg);
+    const jobs = [];
+    let wi = 0;
+    if (extras.gooseTry && extras.gooseTry.length) {
+      for (const id of extras.gooseTry) {
+        const slot = p[wi++ % p.length];
+        const c2 = Object.assign({}, cfg, { forcePunch: id });
+        jobs.push(rpc(slot, { type: 'planSeq0', cfg: c2, unifiedPunch: id, fixedOrder: extras.fixedOrder, name, partKey, mesh }));
+      }
+    }
+    if (extras.needPlanned) {
+      const slot = p[wi++ % p.length];
+      const c2 = Object.assign({}, cfg, { usePlanned: true });
+      jobs.push(rpc(slot, { type: 'planSeq0', cfg: c2, fixedOrder: extras.fixedOrder, name, partKey, mesh }));
+    }
+    const res = await Promise.all(jobs);
+    let outPlan = plan;
+    for (const r of res) {
+      const rp = r.plan;
+      if (rp.unifiedPunch) {
+        if (rp.feasible && (rp.toolChanges || 0) < (outPlan.toolChanges || 0)) { outPlan = rp; }
+      } else if (rp.usePlanned) {
+        outPlan.plannedFix = !!rp.feasible;
+        if (rp.feasible) {
+          const own = new Set(cfg.dies.concat(cfg.punches).flatMap(t => (t.segments || cfg.segments)).map(x => (+x).toFixed(2)));
+          outPlan.plannedLens = [...new Set(
+            (rp.steps || []).flatMap(st => [].concat((st.eval.stack && st.eval.stack.parts) || [], (st.eval.dieStack && st.eval.dieStack.parts) || []))
+              .map(x => (+x).toFixed(2)).filter(x => !own.has(x))
+          )].map(Number).sort((a, b) => a - b);
+        }
+      }
+    }
+    return outPlan;
+  }
+  return {
+    canUse() { return !failed && typeof Worker !== 'undefined'; },
+    runParallelBeam,
+    runExtrasParallel,
+  };
+})();
+
+const SimWorker = (() => {
+  let w = null, seq = 0, activeId = 0;
+  const pending = new Map();
+  function ensure() {
+    if (w) return w;
+    w = new Worker('./worker.js?v=6');
+    w.onmessage = (ev) => {
+      const msg = ev.data || {};
+      const job = pending.get(msg.id);
+      if (!job) return;
+      if (msg.type === 'progress') {
+        if (msg.id === activeId && job.onProgress) job.onProgress(msg.pct, msg.text);
+        return;
+      }
+      pending.delete(msg.id);
+      if (msg.type === 'error') job.reject(new Error(msg.error || 'Worker error'));
+      else job.resolve(msg);
+    };
+    w.onerror = (err) => {
+      const e = new Error(err && err.message ? err.message : 'Background worker error');
+      for (const [, job] of pending) job.reject(e);
+      pending.clear();
+      try { w.terminate(); } catch (_) {}
+      w = null;
+    };
+    return w;
+  }
+  function call(payload, transfer, onProgress) {
+    const worker = ensure();
+    const id = ++seq;
+    activeId = id;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject, onProgress });
+      worker.postMessage(Object.assign({ id }, payload), transfer || []);
+    });
+  }
+  return {
+    available: typeof Worker !== 'undefined',
+    init() { return call({ type: 'init' }); },
+    async openStep(payload, transfer, onProgress) {
+      const usePar = EvalPool.canUse();
+      const res = await call(Object.assign({ type: 'openStep', allowParallel: usePar }, payload), transfer, onProgress);
+      if (res.type === 'needParallelBeam') {
+        if (onProgress) onProgress(45, 'Planning bends across parallel workers…');
+        const cfgPlan = Object.assign({}, payload.cfg);
+        const btRec = payload.savedBendToolsRec;
+        if (btRec && btRec.n === res.nGroups && btRec.tools) cfgPlan.bendTools = btRec.tools;
+        let plan = await EvalPool.runParallelBeam(res.mesh, payload.name, payload.partKey, cfgPlan, res.fixedOrder, onProgress);
+        const used = [...new Set((plan.steps || []).map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
+        const mInfo = SM.analyze(res.mesh, cfgPlan);
+        const heavy = (mInfo.groups || []).some(g => (g.r || 0) >= 2.5) || SM.isFieldRadius(mInfo);
+        const gooseTry = (!cfgPlan.forcePunch && plan.feasible && heavy && used.length >= 2)
+          ? used.filter(pid => { const p = cfgPlan.punches.find(q => q.id === pid); return p && p.throat; })
+          : [];
+        const needPlanned = !plan.feasible && !cfgPlan.usePlanned && cfgPlan.plannedSegments && cfgPlan.plannedSegments.length > 0;
+        plan = await EvalPool.runExtrasParallel(plan, { gooseTry, needPlanned, fixedOrder: res.fixedOrder }, res.mesh, payload.name, payload.partKey, cfgPlan);
+        plan.orderSrc = res.orderSrc || null;
+        return { mesh: res.mesh, plan };
+      }
+      if (res.parallelExtras && usePar) {
+        const cfgEx = Object.assign({}, payload.cfg);
+        const mInfo = SM.analyze(res.mesh, cfgEx);
+        const btRec = payload.savedBendToolsRec;
+        if (btRec && btRec.n === mInfo.groups.length && btRec.tools) cfgEx.bendTools = btRec.tools;
+        res.plan = await EvalPool.runExtrasParallel(res.plan, res.parallelExtras, res.mesh, payload.name, payload.partKey, cfgEx);
+      }
+      return res;
+    },
+    replan(payload, onProgress) { return call(Object.assign({ type: 'replan' }, payload), null, onProgress); },
+    async replanParallel(mesh, name, partKey, cfg, orderRec, nGroups, onProgress) {
+      const so = (orderRec && orderRec.own && orderRec.own.n === nGroups)
+        ? (orderRec.own.off ? { order: null, src: null } : { order: orderRec.own.order, src: 'yours' })
+        : (orderRec && orderRec.proven && orderRec.proven.n === nGroups ? { order: orderRec.proven.order, src: 'proven' } : { order: null, src: null });
+      let plan = await EvalPool.runParallelBeam(mesh, name, partKey, cfg, so.order, onProgress);
+      const needPlanned = !plan.feasible && !cfg.usePlanned && cfg.plannedSegments && cfg.plannedSegments.length > 0;
+      if (needPlanned) plan = await EvalPool.runExtrasParallel(plan, { gooseTry: [], needPlanned: true, fixedOrder: so.order }, mesh, name, partKey, cfg);
+      plan.orderSrc = so.src || null;
+      return { plan };
+    },
+  };
+})();
+
+let openSeq = 0;
 async function initKernel() {
+  if (SimWorker.available) {
+    try {
+      await SimWorker.init();
+      S.occt = { worker: true };
+      $('loading').hidden = true;
+      return;
+    } catch (e) {}
+  }
   S.occt = await window.occtimportjs({ locateFile: n => './' + n });
   $('loading').hidden = true;
 }
@@ -141,13 +384,37 @@ function parseStep(buf) {
   if (nor.length !== pos.length) throw new Error('The STEP file has no surface normals; export it as a solid body.');
   return { pos: Float32Array.from(pos), nor: Float32Array.from(nor), idx: Uint32Array.from(idx), faces };
 }
+function savedOrderRec(name) {
+  const pk = partKey(name);
+  return { own: readOrders()[pk] || null, proven: PROVEN_ORDERS[pk] || null };
+}
 async function openBuffer(u8, name, remember) {
+  const mySeq = ++openSeq;
   try {
-    setStatus('Reading ' + name + ' and planning the bends with the fewest tool setups\u2026 (can take up to half a minute for big parts)');
+    S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
+    const cfgSend = Object.assign({}, S.cfg, { stepOverrides: readPartOverrides(name) });
+    if (S.occt && S.occt.worker) {
+      setStatus('Loading ' + name + '\u2026', 5);
+      const bufCopy = u8.slice().buffer;
+      const btRec = readTools()[partKey(name)] || null;
+      const res = await SimWorker.openStep(
+        { buffer: bufCopy, name, partKey: partKey(name), cfg: cfgSend, savedOrderRec: savedOrderRec(name), savedBendToolsRec: btRec },
+        [bufCopy],
+        (pct, text) => { if (mySeq === openSeq) setStatus(text || ('Planning ' + name + '\u2026'), pct); }
+      );
+      if (mySeq !== openSeq) return;
+      const ok = loadMesh(res.mesh, name, res.plan);
+      if (ok && remember) Recent.add(name, u8);
+      return;
+    }
+    setStatus('Reading ' + name + ' and planning bends\u2026', null);
     await new Promise(r => setTimeout(r, 30));
-    const ok = loadMesh(parseStep(u8), name);
+    if (mySeq !== openSeq) return;
+    const ok = loadMesh(parseStep(u8), name, null);
     if (ok && remember) Recent.add(name, u8);
-  } catch (e) { showError(e.message || String(e)); }
+  } catch (e) {
+    if (mySeq === openSeq) showError(e.message || String(e));
+  }
 }
 
 /* The twenty most recent uploaded STEP files are kept in this browser (IndexedDB) so they can be reopened without uploading again; falls back to memory for this visit if the browser blocks storage */
@@ -174,7 +441,17 @@ const Recent = (() => {
     render
   };
 })();
-function setStatus(t) { $('loading').hidden = false; $('loading').textContent = t; }
+function setStatus(t, pct) {
+  $('loading').hidden = false;
+  const lt = $('loadingText');
+  if (lt) lt.textContent = t;
+  else $('loading').textContent = t;
+  const lp = $('loadingProg');
+  if (lp) {
+    if (pct == null) { lp.hidden = true; }
+    else { lp.hidden = false; lp.value = clamp(pct, 0, 100); }
+  }
+}
 function showError(msg) {
   $('loading').hidden = true;
   $('paneSteps').innerHTML = `<p class="note bad">${msg}</p><p class="hint">Use a STEP file of the folded part as a solid body (AP203/AP214/AP242). Flat patterns and surface models will not work.</p>`;
@@ -182,21 +459,50 @@ function showError(msg) {
 }
 
 /* ---------------- model ---------------- */
-function loadMesh(mesh, name) {
+function loadMesh(mesh, name, precomputedPlan) {
   const model = SM.analyze(mesh, S.cfg);
   if (!model.ok) { showError(model.error); return false; }
   S.name = name; S.model = model; S.mesh0 = mesh;
   { const nm = String(name || '').replace(/\.(stp|step)$/i, ''); $('ptagName').textContent = nm; $('ptag').title = String(name || ''); $('ptag').hidden = !nm; }
   // FIRST field elements (GE-xxxxx files): 0.125" sheet with a 0.125" radius, made with the heavy duty punch and the 88 deg gooseneck
   model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(name || '').trim());
-  buildGeometry(); recompute(true);
-  $('loading').hidden = true;
+  buildGeometry();
+  if (precomputedPlan) {
+    S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
+    const mat = SM.matchMaterial(S.cfg, model.t, model);
+    SM.buildKinematics(model, mat.k);
+    applyPlanResult(precomputedPlan, true);
+    $('loading').hidden = true;
+  } else {
+    recompute(true);
+    $('loading').hidden = true;
+  }
   return true;
 }
 /* Bend order chosen by the shop. PROVEN_ORDERS ships with the site (orders the team has run on the brake);
  * an order set with the arrows on the Steps tab is saved per part name in this browser and wins over both. */
 const PROVEN_ORDERS = { smp_side: { n: 5, order: [1, 2, 3, 4, 0] } };
 const partKey = nm => String(nm || '').replace(/\.(stp|step)$/i, '').trim().toLowerCase().replace(/\s+/g, '_');
+function readAllOverrides() { try { return JSON.parse(localStorage.getItem('titanStepOverrides') || '{}') || {}; } catch (e) { return {}; } }
+function readPartOverrides(nm) { const all = readAllOverrides(); return all[partKey(nm != null ? nm : S.name)] || {}; }
+function writeStepOverride(gid, patch) {
+  const all = readAllOverrides(), pk = partKey(S.name), cur = Object.assign({}, all[pk] || {});
+  const prev = Object.assign({}, cur[gid] || {}, patch || {});
+  if (prev.stack === null) delete prev.stack;
+  if (prev.fingerPos === null || prev.fingerPos === 'auto') delete prev.fingerPos;
+  if (!prev.fingerOffset) delete prev.fingerOffset;
+  if (Object.keys(prev).length) cur[gid] = prev; else delete cur[gid];
+  if (Object.keys(cur).length) all[pk] = cur; else delete all[pk];
+  try { localStorage.setItem('titanStepOverrides', JSON.stringify(all)); } catch (e) {}
+}
+function clearPartOverrides() {
+  const all = readAllOverrides(); delete all[partKey(S.name)];
+  try { localStorage.setItem('titanStepOverrides', JSON.stringify(all)); } catch (e) {}
+}
+function cfgWithOverrides(cfg) {
+  const bt = S.model ? bendTools(S.model.groups.length) : {};
+  return Object.assign({}, cfg || S.cfg, { bendTools: bt, stepOverrides: readPartOverrides() });
+}
 function readOrders() { try { return JSON.parse(localStorage.getItem('bmBendOrders') || '{}') || {}; } catch (e) { return {}; } }
 function writeOrder(rec) { const all = readOrders(); if (rec) all[partKey(S.name)] = rec; else delete all[partKey(S.name)]; try { localStorage.setItem('bmBendOrders', JSON.stringify(all)); } catch (e) {} }
 function savedOrder(n) {
@@ -220,30 +526,91 @@ function setBendTool(gid, key, val) {
 }
 /* The machine is programmed with the included angle between the two legs: flat sheet = 180 degrees, a right-angle flange = 90, a 45 degree bend = 135 */
 const mang = d => 180 - d;
-function recompute(fresh) {
-  S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });   // goosenecks fixed one way round in Setup (auto: the planner picks per bend)
-  const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
-  SM.buildKinematics(m, mat.k);
-  const so = savedOrder(m.groups.length); S.orderSrc = so.src;
-  if (!so.order) { const r = readTools()[partKey(S.name)]; if (r && r.n === m.groups.length && Array.isArray(r.order) && r.order.length === r.n) so.order = r.order; }
-  S.cfg.forcePunch = S.cfg.forceDie = null;
-  const cfgP = Object.assign({}, S.cfg, { bendTools: bendTools(m.groups.length) });
-  S.plan = SM.planSequence(m, cfgP, null, so.order);
-  // blocked with today's tooling: would the back-ordered sizes fix it? (tells designers whether it is the part or the tools)
-  S.plannedFix = false;
-  S.plannedLens = [];
-  if (!S.plan.feasible && !S.cfg.usePlanned && S.cfg.plannedSegments && S.cfg.plannedSegments.length) { try { const pp = SM.planSequence(m, Object.assign({}, cfgP, { usePlanned: true }), null, so.order); S.plannedFix = pp.feasible;
-    if (pp.feasible) { const own = new Set(S.cfg.dies.concat(S.cfg.punches).flatMap(t => (t.segments || S.cfg.segments)).map(x => (+x).toFixed(2))); S.plannedLens = [...new Set(pp.steps.flatMap(st => [].concat((st.eval.stack && st.eval.stack.parts) || [], (st.eval.dieStack && st.eval.dieStack.parts) || [])).map(x => (+x).toFixed(2)).filter(x => !own.has(x)))].map(Number).sort((a, b) => a - b); } } catch (e) {} }
+let replanSeq = 0;
+function applyPlanResult(planData, fresh) {
+  const m = S.model;
+  for (const st of (planData.steps || [])) {
+    if (st.formedBefore && !(st.formedBefore instanceof Set)) st.formedBefore = new Set(st.formedBefore);
+  }
+  S.plan = planData;
+  S.orderSrc = planData.orderSrc !== undefined ? planData.orderSrc : savedOrder(m.groups.length).src;
+  S.plannedFix = !!planData.plannedFix;
+  S.plannedLens = planData.plannedLens || [];
   S.flat = SM.flatInfo(m);
   S.steps = S.plan.steps.map((st, i) => {
     const g = m.groups[st.group], ev = st.eval, b = ev.best, prev = i ? m.groups[S.plan.steps[i - 1].group] : null;
     return { i, gid: st.group, g, gauge: st.gauge || null, angle: g.theta * R2D, ev, b, formedBefore: st.formedBefore, toolChange: !!st.toolChange, changePunch: !!st.changePunch, changeDie: !!st.changeDie, changeWhy: st.changeWhy || null, reuseStack: !!ev.forcedStack, flipPart: !!prev && prev.dir !== g.dir, rotate: !!prev && Math.abs(SM.math.dot(prev.axis, g.axis)) < 0.999 };
   });
   edgeDists();
-  if (fresh) { S.tt = 0; setHead(0); S.stepIdx = 0; S.playing = false; setupDisplay(); }
+  if (fresh) { S.u = 0; S.tt = 0; setHead(0); S.stepIdx = 0; S.playing = false; setupDisplay(); }
   S.stepIdx = clamp(S.stepIdx, 0, S.steps.length - 1);
-  renderSteps(); renderSetup(); applyAll(); updateBar();
+  if (!fresh) S.u = clamp(S.u || 0, 0, S.steps.length);
+  S._transCache = new Map();
+  S._brakePoseKey = '';
+  renderSteps(); renderTimeline(); renderSetup(); applyAll(); updateBar();
   if (drawingTab) drawingTab.invalidate();
+  if (bendcutTab) bendcutTab.invalidate();
+}
+function recomputeSync(fresh) {
+  S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });   // goosenecks fixed one way round in Setup (auto: the planner picks per bend)
+  const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
+  SM.buildKinematics(m, mat.k);
+  const so = savedOrder(m.groups.length);
+  if (!so.order) { const r = readTools()[partKey(S.name)]; if (r && r.n === m.groups.length && Array.isArray(r.order) && r.order.length === r.n) so.order = r.order; }
+  S.cfg.forcePunch = S.cfg.forceDie = null;
+  const cfgP = cfgWithOverrides(S.cfg);
+  const plan = SM.planSequence(m, cfgP, null, so.order);
+  // blocked with today's tooling: would the back-ordered sizes fix it? (tells designers whether it is the part or the tools)
+  let plannedFix = false, plannedLens = [];
+  if (!plan.feasible && !S.cfg.usePlanned && S.cfg.plannedSegments && S.cfg.plannedSegments.length) {
+    try {
+      const pp = SM.planSequence(m, Object.assign({}, cfgP, { usePlanned: true }), null, so.order);
+      plannedFix = pp.feasible;
+      if (pp.feasible) {
+        const own = new Set(S.cfg.dies.concat(S.cfg.punches).flatMap(t => (t.segments || S.cfg.segments)).map(x => (+x).toFixed(2)));
+        plannedLens = [...new Set(pp.steps.flatMap(st => [].concat((st.eval.stack && st.eval.stack.parts) || [], (st.eval.dieStack && st.eval.dieStack.parts) || [])).map(x => (+x).toFixed(2)).filter(x => !own.has(x)))].map(Number).sort((a, b) => a - b);
+      }
+    } catch (e) {}
+  }
+  applyPlanResult(Object.assign({}, plan, { orderSrc: so.src, plannedFix, plannedLens }), fresh);
+}
+async function recompute(fresh) {
+  if (!S.model) return;
+  if (fresh || !(S.occt && S.occt.worker)) {
+    recomputeSync(fresh);
+    return;
+  }
+  const mySeq = ++replanSeq;
+  S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
+  const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
+  SM.buildKinematics(m, mat.k);
+  S.cfg.forcePunch = S.cfg.forceDie = null;
+  const cfgSend = cfgWithOverrides(S.cfg);
+  const showTimer = setTimeout(() => { if (mySeq === replanSeq) setStatus('Updating bend plan\u2026', null); }, 120);
+  try {
+    const so = savedOrder(m.groups.length);
+    if (!so.order) { const r = readTools()[partKey(S.name)]; if (r && r.n === m.groups.length && Array.isArray(r.order) && r.order.length === r.n) so.order = r.order; }
+    const btRec = readTools()[partKey(S.name)] || null;
+    const ordRec = so.order && !so.src && btRec && Array.isArray(btRec.order) ? { own: { n: m.groups.length, order: so.order }, proven: null } : savedOrderRec(S.name);
+    const res = (m.groups.length > 7 && !so.order && EvalPool.canUse())
+      ? await SimWorker.replanParallel(S.mesh0, S.name, partKey(S.name), cfgSend, ordRec, m.groups.length, (pct, text) => {
+          if (mySeq === replanSeq) { clearTimeout(showTimer); setStatus(text || 'Re-planning bends\u2026', pct); }
+        })
+      : await SimWorker.replan(
+          { name: S.name, partKey: partKey(S.name), mesh: S.mesh0, cfg: cfgSend, savedOrderRec: ordRec, fixedOrder: so.order, orderSrc: so.src },
+          (pct, text) => {
+            if (mySeq === replanSeq) { clearTimeout(showTimer); setStatus(text || 'Re-planning bends\u2026', pct); }
+          }
+        );
+    clearTimeout(showTimer);
+    if (mySeq !== replanSeq) return;
+    $('loading').hidden = true;
+    applyPlanResult(res.plan, false);
+  } catch (e) {
+    clearTimeout(showTimer);
+    $('loading').hidden = true;
+    if (mySeq === replanSeq) recomputeSync(fresh);
+  }
 }
 function buildGeometry() {
   const m = S.model, nV = m.nV;
@@ -347,36 +714,207 @@ function applyPart() {
   S.mesh.quaternion.copy(S.q); S.mesh.position.copy(S.off);
   grid.visible = true; grid.position.set(0, 0, 0); grid.quaternion.identity(); grid.rotation.x = Math.PI / 2; toolsGroup.visible = false;
 }
-// brake play head: the first part of the motion brings the punch down to the sheet, then the bend forms
-const APPROACH = 0.22;
-function setHead(h) { S.h = clamp(h, 0, 1); S.ap = Math.min(1, S.h / APPROACH); S.p = Math.max(0, (S.h - APPROACH) / (1 - APPROACH)); }
-function leadIn() { const ap = S.ap == null ? 1 : S.ap; return 26 * (1 - ease(ap)); }
+// brake play head: pull-turn-slide transition (steps 2+), approach punch down, bend stroke, punch lift
+const TRANS_END = 0.44, APP_END_TRANS = 0.54, APP_END_FIRST = 0.18, BEND_END = 0.90;
+const smooth5 = t => { t = clamp(t, 0, 1); return t * t * t * (t * (t * 6 - 15) + 10); };
+const tcOf = st => {
+  if (!st || !st.b) return 0;
+  const b = st.b, L = st.ev && st.ev.stack ? st.ev.stack.length : 50;
+  const blks = b.dieBlocks && b.dieBlocks.length ? b.dieBlocks : (b.toolBlocks && b.toolBlocks.length ? b.toolBlocks : [{ c: b.toolOff || 0, len: L }]);
+  return blks.reduce((a, q) => a + q.c, 0) / blks.length;
+};
+function setHead(h) {
+  S.h = clamp(h, 0, 1);
+  S.phase = S.h < 0.22 ? 'approach' : 'bend';
+  S.transU = 1;
+  S.transStage = null;
+  S.ap = smooth5(Math.min(1, S.h / 0.22));
+  S.p = Math.max(0, (S.h - 0.22) / 0.78);
+}
+function setBrakePhase(f, hasTrans) {
+  const canTrans = hasTrans && S.rootRef && S.rootRef.length >= 3;
+  const appStart = canTrans ? TRANS_END : 0;
+  const appEnd = canTrans ? APP_END_TRANS : APP_END_FIRST;
+  if (canTrans && f < appStart) {
+    S.phase = 'trans';
+    S.transU = clamp(f / appStart, 0, 1);
+    S.transStage = S.transU < 0.30 ? 'pull' : S.transU < 0.74 ? 'turn' : 'in';
+    S.ap = 0;
+    S.p = S.unfold ? 1 : 0;
+  } else if (f < appEnd) {
+    S.phase = 'approach';
+    S.transU = 1;
+    S.transStage = null;
+    S.ap = smooth5((f - appStart) / Math.max(1e-4, appEnd - appStart));
+    S.p = S.unfold ? 1 : 0;
+  } else if (f <= BEND_END) {
+    const sf = (f - appEnd) / (BEND_END - appEnd);
+    S.phase = 'bend';
+    S.transU = 1;
+    S.transStage = null;
+    S.ap = 1;
+    S.p = S.unfold ? clamp(1 - sf, 0, 1) : clamp(sf, 0, 1);
+  } else {
+    S.phase = 'lift';
+    S.transU = 1;
+    S.transStage = null;
+    S.ap = 1 - smooth5((f - BEND_END) / (1 - BEND_END));
+    S.p = S.unfold ? 0 : 1;
+  }
+}
+function leadIn() { const ap = S.ap == null ? 1 : S.ap; return 65 * (1 - ap); }
+const _ONE_SCALE = new THREE.Vector3(1, 1, 1);
+const _TMP_POS = new THREE.Vector3();
+const _TMP_QUAT = new THREE.Quaternion();
+const _TMP_MAT = new THREE.Matrix4();
+const _TMP_SCALE = new THREE.Vector3();
+function brakeFrameFromPts(pts, xc) {
+  const p0 = new THREE.Vector3(pts[0][0] - xc, pts[0][1], pts[0][2]);
+  const p1 = new THREE.Vector3(pts[1][0] - xc, pts[1][1], pts[1][2]);
+  const p2 = new THREE.Vector3(pts[2][0] - xc, pts[2][1], pts[2][2]);
+  const x = p1.clone().sub(p0).normalize();
+  const z = new THREE.Vector3().crossVectors(x, p2.clone().sub(p0)).normalize();
+  const y = new THREE.Vector3().crossVectors(z, x).normalize();
+  return new THREE.Matrix4().makeBasis(x, y, z).setPosition(p0);
+}
+function getBrakeTransition(prevSt, st, unfold) {
+  if (!prevSt || !st || !S.rootRef || S.rootRef.length < 3) return null;
+  S._transCache = S._transCache || new Map();
+  const key = prevSt.i + '>' + st.i + '|' + (unfold ? 1 : 0) + '|' + prevSt.b.flip + '|' + st.b.flip;
+  let tr = S._transCache.get(key);
+  if (!tr) {
+    const m = S.model;
+    const step = Math.max(1, Math.floor(m.nV / 250));
+    const sampleVl = [];
+    for (let v = 0; v < m.nV; v += step) sampleVl.push(v);
+    const vl = S.rootRef.concat(sampleVl);
+    const tc0 = tcOf(prevSt), tc1 = tcOf(st);
+    const bp0 = SM.brakePose(m, prevSt.g, prevSt.formedBefore, unfold ? 0 : 1, prevSt.b.flip, prevSt.ev.die, vl, null, true);
+    const F0r = brakeFrameFromPts(bp0.pts, prevSt.b.xc + tc0);
+    const bp1 = SM.brakePose(m, st.g, st.formedBefore, unfold ? 1 : 0, st.b.flip, st.ev.die, vl, null, true);
+    const F1r = brakeFrameFromPts(bp1.pts, st.b.xc + tc1);
+
+    const bounds = (pts, xOff) => {
+      let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, z0 = 1e9, z1 = -1e9;
+      for (let i = 3; i < pts.length; i++) {
+        const px = pts[i][0] - xOff, py = pts[i][1], pz = pts[i][2];
+        if (px < x0) x0 = px; if (px > x1) x1 = px;
+        if (py < y0) y0 = py; if (py > y1) y1 = py;
+        if (pz < z0) z0 = pz; if (pz > z1) z1 = pz;
+      }
+      return {
+        ctr: new THREE.Vector3((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2),
+        maxR: Math.hypot((x1 - x0) / 2, (y1 - y0) / 2, (z1 - z0) / 2),
+        maxY: y1,
+      };
+    };
+    const b0 = bounds(bp0.pts, prevSt.b.xc + tc0);
+    const b1 = bounds(bp1.pts, st.b.xc + tc1);
+
+    const q0 = new THREE.Quaternion(), q1 = new THREE.Quaternion();
+    const tmpP = new THREE.Vector3(), tmpS = new THREE.Vector3();
+    F0r.decompose(tmpP, q0, tmpS);
+    F1r.decompose(tmpP, q1, tmpS);
+    if (q0.dot(q1) < 0) q1.set(-q1.x, -q1.y, -q1.z, -q1.w);
+    let qMid = null;
+    if (Math.abs(q0.dot(q1)) < 0.08) {
+      qMid = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2).multiply(q0);
+    }
+
+    const c0 = b0.ctr;
+    const c1 = c0.clone().applyMatrix4(F0r.clone().invert()).applyMatrix4(F1r);
+    const F1c = new THREE.Matrix4().compose(c1, q1, _ONE_SCALE);
+    const F1inv = F1c.clone().invert();
+
+    const ang = 2 * Math.acos(clamp(Math.abs(q0.dot(q1)), 0, 1));
+    const clearY = Math.min(540, Math.max(210, Math.max(b0.maxR, b1.maxR) + 115, Math.max(b0.maxY, b1.maxY) + 100));
+    const stageY = Math.min(c0.y - 150, c1.y - 150, -clearY);
+    const liftGap = 8;
+    const flipArc = ang > 0.25 ? 28 : 0;
+    const prevXR = gaugeXR(prevSt);
+    const prevEndY = prevSt.b.R + gaugeDY(prevSt, unfold ? 0 : 1) + prevXR.dx;
+    const prevEndZ = gaugeHeight(prevSt.b) + prevXR.dr;
+    const prevTip = bp0.innerApexZ;
+
+    tr = { c0, c1, q0, q1, qMid, F1inv, stageY, liftGap, flipArc, prevEndY, prevEndZ, tc0, tc1, prevTip };
+    S._transCache.set(key, tr);
+  }
+  return tr;
+}
 function applyBrake() {
   const m = S.model, st = S.steps[S.stepIdx], b = st.b, die = st.ev.die;
-  const bp = SM.brakePose(m, st.g, st.formedBefore, S.p, b.flip, die, []);
-  const P = bp.pose.pos, N = bp.pose.nor, nV = m.nV;
-  for (let v = 0; v < nV; v++) {
-    const q = bp.toBrake([P[3 * v], P[3 * v + 1], P[3 * v + 2]]), n = bp.toBrakeDir([N[3 * v], N[3 * v + 1], N[3 * v + 2]]);
-    S.pos[3 * v] = q[0] - b.xc; S.pos[3 * v + 1] = q[1]; S.pos[3 * v + 2] = q[2]; S.nor[3 * v] = n[0]; S.nor[3 * v + 1] = n[1]; S.nor[3 * v + 2] = n[2];
-  }
-  const sg = new Array(m.groups.length).fill(0); st.formedBefore.forEach(g => sg[g] = 1); sg[st.gid] = S.p;
-  // a bend with no clean setup: show where the part runs into the machine, in red, and name what it hits
-  S.hitV = null; const ca = $('cAlert');
-  if (!st.ev.ok) {
-    S.hitV = new Uint8Array(nV); const names = new Set(), act = st.gid;
+  const poseKey = [S.stepIdx, S.p.toFixed(4), b.flip, die ? die.id : '', S.unfold ? 1 : 0].join('|');
+  const needPose = S._brakePoseKey !== poseKey;
+  const tcNow = tcOf(st);
+  if (needPose) {
+    const bp = SM.brakePose(m, st.g, st.formedBefore, S.p, b.flip, die, []);
+    const P = bp.pose.pos, N = bp.pose.nor, nV = m.nV;
     for (let v = 0; v < nV; v++) {
-      if (m.zT[v] === 1 && m.edgeOfPiece.has(m.zI[v]) && m.edgeOfPiece.get(m.zI[v]).group === act) continue;   // the bend itself touches the tools
-      const h = SM.obstacleHit(cfgFor(st.ev), st.ev, b, bp.innerApexZ, S.pos[3 * v] + b.xc, S.pos[3 * v + 1], S.pos[3 * v + 2]); if (h) { S.hitV[v] = 1; names.add(h); }
+      const q = bp.toBrake([P[3 * v], P[3 * v + 1], P[3 * v + 2]]), n = bp.toBrakeDir([N[3 * v], N[3 * v + 1], N[3 * v + 2]]);
+      S.pos[3 * v] = q[0] - b.xc - tcNow; S.pos[3 * v + 1] = q[1]; S.pos[3 * v + 2] = q[2]; S.nor[3 * v] = n[0]; S.nor[3 * v + 1] = n[1]; S.nor[3 * v + 2] = n[2];
     }
-    const fix = S.model && S.model.fieldPart ? 'No tooling on hand clears it (see the steps list).' : S.plannedFix ? 'It needs a tool length you do not have yet, or a design change (see the steps list).' : 'Design change needed (see the steps list).';
-    if (ca) { ca.textContent = names.size ? '\u2716 Collision: the part hits ' + [...names].join(', ') + '. ' + fix : '\u2716 This bend has no clean setup. ' + fix; ca.hidden = false; }
-  } else if (ca) ca.hidden = true;
-  colorize(st.gid, sg);
-  S.mesh.quaternion.identity(); S.mesh.position.set(0, 0, 0);
+    const sg = new Array(m.groups.length).fill(0); st.formedBefore.forEach(g => sg[g] = 1); sg[st.gid] = S.p;
+    S.hitV = null;
+    if (!st.ev.ok) {
+      S.hitV = new Uint8Array(nV); const names = new Set(), act = st.gid;
+      for (let v = 0; v < nV; v++) {
+        if (m.zT[v] === 1 && m.edgeOfPiece.has(m.zI[v]) && m.edgeOfPiece.get(m.zI[v]).group === act) continue;
+        const h = SM.obstacleHit(cfgFor(st.ev), st.ev, b, bp.innerApexZ, S.pos[3 * v] + b.xc + tcNow, S.pos[3 * v + 1], S.pos[3 * v + 2]); if (h) { S.hitV[v] = 1; names.add(h); }
+      }
+      const fix = S.model && S.model.fieldPart ? 'No tooling on hand clears it (see the steps list).' : S.plannedFix ? 'It needs a tool length you do not have yet, or a design change (see the steps list).' : 'Design change needed (see the steps list).';
+      S._lastAlert = names.size ? '\u2716 Collision: the part hits ' + [...names].join(', ') + '. ' + fix : '\u2716 This bend has no clean setup. ' + fix;
+    } else {
+      S._lastAlert = null;
+    }
+    colorize(st.gid, sg);
+    S._tipBase = bp.innerApexZ;
+    S._brakePoseKey = poseKey;
+    S._geoDirty = true;
+  } else {
+    S._geoDirty = false;
+  }
+  const ca = $('cAlert');
+  if (ca) {
+    if (S.phase === 'trans' || !S._lastAlert) ca.hidden = true;
+    else { ca.textContent = S._lastAlert; ca.hidden = false; }
+  }
+  let activeTr = null;
+  if (S.phase === 'trans' && S.transU < 1) {
+    const order = S.unfold ? S.steps.slice().reverse() : S.steps;
+    const boxIdx = S.unfold ? (S.steps.length - 1 - S.stepIdx) : S.stepIdx;
+    const prevSt = boxIdx > 0 ? order[boxIdx - 1] : null;
+    const tr = getBrakeTransition(prevSt, st, S.unfold);
+    activeTr = tr;
+    if (tr) {
+      const f = S.transU;
+      const uPull = smooth5(f / 0.36);
+      const uTurn = smooth5((f - 0.20) / 0.60);
+      const uIn = smooth5((f - 0.64) / 0.36);
+      if (tr.qMid) {
+        if (uTurn < 0.5) _TMP_QUAT.slerpQuaternions(tr.q0, tr.qMid, uTurn * 2);
+        else _TMP_QUAT.slerpQuaternions(tr.qMid, tr.q1, (uTurn - 0.5) * 2);
+      } else {
+        _TMP_QUAT.slerpQuaternions(tr.q0, tr.q1, uTurn);
+      }
+      const x = tr.c0.x + (tr.c1.x - tr.c0.x) * uTurn;
+      const y = f < 0.5 ? (tr.c0.y + (tr.stageY - tr.c0.y) * uPull) : (tr.stageY + (tr.c1.y - tr.stageY) * uIn);
+      const zBase = tr.c0.z + (tr.c1.z - tr.c0.z) * uTurn;
+      const zClear = tr.liftGap * (uPull - uIn) + tr.flipArc * Math.sin(Math.PI * uTurn);
+      _TMP_POS.set(x, y, zBase + zClear);
+      _TMP_MAT.compose(_TMP_POS, _TMP_QUAT, _ONE_SCALE).multiply(tr.F1inv);
+      _TMP_MAT.decompose(S.mesh.position, S.mesh.quaternion, _TMP_SCALE);
+    } else {
+      S.mesh.quaternion.identity(); S.mesh.position.set(0, 0, 0);
+    }
+  } else {
+    S.mesh.quaternion.identity(); S.mesh.position.set(0, 0, 0);
+  }
+  const tipBase = S._tipBase != null ? S._tipBase : 0;
+  const tip = (activeTr && activeTr.prevTip != null) ? (activeTr.prevTip + (tipBase - activeTr.prevTip) * smooth5(S.transU)) : tipBase;
   grid.visible = false; toolsGroup.visible = true;
-  (S.punchMeshes || []).forEach(pm => { pm.position.z = bp.innerApexZ + leadIn(); });
-  S.tipNow = bp.innerApexZ;
-  updateGauge();
+  (S.punchMeshes || []).forEach(pm => { pm.position.z = tip + leadIn(); });
+  S.tipNow = tip;
+  updateGauge(activeTr);
 }
 /* Back gauge: where the X axis (front-back, from the die centre) is right now (retract recommendation applied or not) and whether the part is in the fingers */
 // Back gauge move during the stroke (BendCut retract): distance and speed, per step. The move starts when the punch pinches the sheet
@@ -414,9 +952,21 @@ function gaugeHitAt(st, p) {
   if (!g.hitAt[k]) return false; const need = g.needAt ? g.needAt[k] : g.delta; return gaugeDY(st, k / (N - 1)) + gaugeXR(st).dx + 0.05 < need;
 }
 function gaugeStillHits(st) { const g = st.gauge; if (!g || !g.hitAt) return -1; for (let k = 0; k < g.hitAt.length; k++) if (gaugeHitAt(st, k / (g.hitAt.length - 1))) return k / (g.hitAt.length - 1); return -1; }
-function updateGauge() {
+function updateGauge(activeTr) {
   const st = S.steps[S.stepIdx], al = $('gAlert'), R = st.b.R, xr = gaugeXR(st), dy = gaugeDY(st, S.p) + xr.dx, mv = gaugeMove(st);
-  if (gaugeGroup) { gaugeGroup.position.y = dy; gaugeGroup.position.z = xr.dr; }
+  if (gaugeGroup) {
+    if (activeTr && S.phase === 'trans' && S.transU < 1) {
+      const w = 1 - smooth5(S.transU);
+      const zNow = xr.dr;
+      gaugeGroup.position.x = (activeTr.tc1 - activeTr.tc0) * w;
+      gaugeGroup.position.y = dy + (activeTr.prevEndY - R - dy) * w;
+      gaugeGroup.position.z = zNow + (activeTr.prevEndZ - gaugeHeight(st.b) - zNow) * w;
+    } else {
+      gaugeGroup.position.x = 0;
+      gaugeGroup.position.y = dy;
+      gaugeGroup.position.z = xr.dr;
+    }
+  }
   if (S.dimLine) S.dimLine.scale.y = Math.max(0.001, R + dy);
   const hit = gaugeHitAt(st, S.p);
   (S.fingerMats || []).forEach(mt => mt.color.set(hit ? 0xe5484d : 0xc7ccd1));
@@ -465,8 +1015,11 @@ function applyAll() {
   if (!S.model) return;
   if (S.view === 'part') { S.hitV = null; applyPart(); $('gAlert').hidden = true; if ($('cAlert')) $('cAlert').hidden = true; } else { buildTools(); applyBrake(); }
   updateShiftNote();
-  const g = S.geo.attributes; g.position.needsUpdate = g.normal.needsUpdate = g.color.needsUpdate = true;
-  placeSideTags(); updateReadout(); markSteps(); S.dirty = true;
+  if (S._geoDirty !== false) {
+    const g = S.geo.attributes; g.position.needsUpdate = g.normal.needsUpdate = g.color.needsUpdate = true;
+    placeSideTags();
+  }
+  updateReadout(); markSteps(); S.dirty = true;
 }
 
 /* ---------------- brake tooling scene ---------------- */
@@ -485,6 +1038,7 @@ function buildTools() {
   while (toolsGroup.children.length) { const o = toolsGroup.children.pop(); o.geometry && o.geometry.dispose(); }
   const addMesh = (geo, color, edge) => { const mm = new THREE.Mesh(geo, mkSteel(color, 1)); toolsGroup.add(mm); if (edge) { const ls = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x1b2227, transparent: true, opacity: 0.55 })); mm.add(ls); } return mm; };
   const blocks = b.toolBlocks && b.toolBlocks.length ? b.toolBlocks : [{ c: b.toolOff || 0, len: L }];
+  const tc = (b.dieBlocks || blocks).reduce((a, q) => a + q.c, 0) / (b.dieBlocks || blocks).length;
   S.punchMeshes = []; S.frameMeshes = [];
   // each block is drawn as the separate segments it is made of (e.g. a 2 in and a 1.5 in punch), with a thin seam between them
   const segsOf = (len, st) => {
@@ -496,23 +1050,23 @@ function buildTools() {
   const eachSeg = (c, len, st, fn) => { const r = segsOf(len, st); let x = c - len / 2; r.segs.forEach(l => { fn(x + l / 2, Math.max(1, l - 0.6)); x += l + r.gap; }); };
   const addDie = (c, len) => eachSeg(c, len, st.ev.dieStack || st.ev.stack, (cc, l) => {   // die body + its 0.5 x 0.5 in tang in the slot
     addMesh(extrudeYZ(SM.dieProfile(die), l), 0x7d8a94, true).position.x = cc; addMesh(new THREE.BoxGeometry(l, 12.7, 12.7).translate(0, 0, -die.height - 6.35), 0x6f7c86, true).position.x = cc; });
-  (b.dieBlocks || []).forEach(dbk => addDie(dbk.c, dbk.len));
-  blocks.forEach(bl => {   // the tooling may be slid along the bend line or split into separate blocks
-    if (!b.dieBlocks) addDie(bl.c, bl.len);
-    eachSeg(bl.c, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); });
+  (b.dieBlocks || []).forEach(dbk => addDie(dbk.c - tc, dbk.len));
+  blocks.forEach(bl => {   // the tooling sits centred on the brake bed (x = 0) while the part slides to -tc
+    if (!b.dieBlocks) addDie(bl.c - tc, bl.len);
+    eachSeg(bl.c - tc, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); });
   });
   // back gauge: bar + two flat-faced fingers, front faces at y = R
   
   { // the T-slot base the dies sit on (measured from the team's CAD: 2.362 in wide, 1.19 in tall, 0.5 in slot for the die tang); below it the machine is drawn as a plain block
-    const M0 = S.cfg.machine, th = M0.tableHalf || 30, bh = M0.bedHalf || 420.29, bt = M0.baseH || 30.23, sh = M0.slotHalf || 6.92, sdp = M0.slotDepth || 13.34, tc = (b.dieBlocks || blocks).reduce((a, q) => a + q.c, 0) / (b.dieBlocks || blocks).length;
+    const M0 = S.cfg.machine, th = M0.tableHalf || 30, bh = M0.bedHalf || 420.29, bt = M0.baseH || 30.23, sh = M0.slotHalf || 6.92, sdp = M0.slotDepth || 13.34;
     const H = die.height, sec = [[-th, -H - bt], [th, -H - bt], [th, -H], [sh, -H], [sh, -H - sdp], [-sh, -H - sdp], [-sh, -H], [-th, -H]];
-    addMesh(extrudeYZ(sec, 2 * bh), 0x6b767e, true).position.x = tc;
+    addMesh(extrudeYZ(sec, 2 * bh), 0x6b767e, true).position.x = 0;
     // 1/4-20 hex head bolts in the tapped holes, tightened from the front of the base (they clamp the die tangs): 3, 9 and 15 in each side of centre
     const bz = -H - bt + 21.97, stand = 7.9;   // bolt axis height (from the team's CAD); the head stands about 5/16 in off the face
     const hexG = new THREE.CylinderGeometry(6.41, 6.41, 4.0, 6), shankG = new THREE.CylinderGeometry(3.17, 3.17, stand - 4.0, 16);
     [-381, -228.6, -76.2, 76.2, 228.6, 381].forEach(xb => [-1].forEach(sd => {   // front side only
-      const h = addMesh(hexG.clone().rotateY(Math.PI / 6), 0x3a4148, true); h.position.set(tc + xb, sd * (th + stand - 2.0), bz);
-      const sk = addMesh(shankG.clone(), 0x8a949c, false); sk.position.set(tc + xb, sd * (th + (stand - 4.0) / 2), bz);
+      const h = addMesh(hexG.clone().rotateY(Math.PI / 6), 0x3a4148, true); h.position.set(xb, sd * (th + stand - 2.0), bz);
+      const sk = addMesh(shankG.clone(), 0x8a949c, false); sk.position.set(xb, sd * (th + (stand - 4.0) / 2), bz);
     }));
     // punch holder from the team's CAD (mount bar, clamp plates and clamp handles); it rides with the punch
     const PH = window.PUNCH_HOLDER;
@@ -526,24 +1080,24 @@ function buildTools() {
         const hd = new THREE.Mesh(new THREE.CylinderGeometry(5.55, 5.55, 3.4, 20), mkSteel(0x2a2e33, 1)); hd.position.set(hx, -14.6 - 1.7, axisZ); inner.add(hd); });
       else PH.handleX.forEach(hx => { const piv = new THREE.Group(); piv.position.set(hx, 0, axisZ); if (down) piv.rotation.y = Math.PI;
         PH.handle.forEach((p, k) => { const mm = mk(p, k === 1 ? 0x22272c : 0xa9b3bb, false); mm.position.set(0, 0, -axisZ); piv.add(mm); }); inner.add(piv); });
-      holder.position.x = tc; toolsGroup.add(holder); S.punchMeshes.push(holder);
+      holder.position.x = 0; toolsGroup.add(holder); S.punchMeshes.push(holder);
     }
     // bed plate under the base and the two side frames behind the die (team's CAD, T-SlotBase.stp)
     const F = SM.FRAME;
-    addMesh(new THREE.BoxGeometry(2 * bh, 2 * F.plateHalf, F.plateDepth).translate(0, 0, -H - bt - F.plateDepth / 2), 0x59636b, true).position.x = tc;
+    addMesh(new THREE.BoxGeometry(2 * bh, 2 * F.plateHalf, F.plateDepth).translate(0, 0, -H - bt - F.plateDepth / 2), 0x59636b, true).position.x = 0;
     const fpoly = F.poly.map(q => [q[0], q[1] - H]);
-    [-1, 1].forEach(sd => { const fm = addMesh(extrudeYZ(fpoly, F.xOut - F.xIn), 0xa3acb3, true); fm.material.transparent = true; fm.material.opacity = 0.5; fm.material.depthWrite = false; fm.position.x = tc + sd * (F.xIn + F.xOut) / 2; S.frameMeshes = (S.frameMeshes || []); S.frameMeshes.push(fm); });
+    [-1, 1].forEach(sd => { const fm = addMesh(extrudeYZ(fpoly, F.xOut - F.xIn), 0xa3acb3, true); fm.material.transparent = true; fm.material.opacity = 0.5; fm.material.depthWrite = false; fm.position.x = sd * (F.xIn + F.xOut) / 2; S.frameMeshes = (S.frameMeshes || []); S.frameMeshes.push(fm); });
   }
   gaugeGroup = new THREE.Group(); toolsGroup.add(gaugeGroup); S.fingerMats = [];
   const M = S.cfg.machine, half = (M.fingerWidth || 50.8) / 2, fh = M.fingerHeight, below = M.fingerBelow != null ? M.fingerBelow : 9.525, body = M.fingerBody || 76.2, foot = M.fingerFoot || 25.4, sw = (M.slotW || 31.78) / 2, sd = M.slotD || 29.2, rr = (fh + below) / 2, cz = (fh - below) / 2, R = b.R;
   const put = (mm, grp) => { toolsGroup.remove(mm); mm.material.side = THREE.DoubleSide; grp.add(mm); return mm; };
   // gauge bar and carriage behind the fingers
-  put(addMesh(new THREE.BoxGeometry(260, 26, 50).translate(0, R + body + 13, 5), 0x66737d, true), gaugeGroup);
+  put(addMesh(new THREE.BoxGeometry(260, 26, 50).translate(-tc, R + body + 13, 5), 0x66737d, true), gaugeGroup);
   const yc = R + body - rr, arc = []; for (let i = 0; i <= 12; i++) { const a = -Math.PI / 2 + Math.PI * i / 12; arc.push([yc + rr * Math.cos(a), cz + rr * Math.sin(a)]); }
   const blockPoly = [[R - foot, -below], [R + body - sd, -below], [R + body - sd, fh], [R, fh], [R, 0], [R - foot, 0]];
   const tangPoly = [[R + body - sd, -below], [yc, -below]].concat(arc, [[yc, fh], [R + body - sd, fh]]);
   (b.fingers.length ? b.fingers : [0]).forEach(fx => {
-    const fg = new THREE.Group(); fg.position.x = fx; gaugeGroup.add(fg);
+    const fg = new THREE.Group(); fg.position.x = fx - tc; gaugeGroup.add(fg);
     if (b.fingerPos === 'toe') { fg.position.y = foot; fg.position.z = gaugeHeight(b); }   // bottom position: the sheet touches the lower edge, the upper edge stands 1 in behind it
     const mk = (poly, w, x0) => { const mm = put(addMesh(extrudeYZ(poly, w).translate(x0, 0, 0), 0xc7ccd1, true), fg); S.fingerMats.push(mm.material); return mm; };
     mk(blockPoly, 2 * half, 0); const tw = half - sw; mk(tangPoly, tw, sw + tw / 2); mk(tangPoly, tw, -(sw + tw / 2));
@@ -576,7 +1130,7 @@ function setView(v, force) {
   if (!force && S.view === v) return;
   S.view = v; S.playing = false; toolsKey = '';
   $('legend').style.display = '';
-  if (v === 'part') { if (S.size) fitPart(); } else { setHead(0); if (S.steps.length) fitBrake(S.cam); }
+  if (v === 'part') { applyTimelineU(timelineU()); if (S.size) fitPart(); } else { applyTimelineU(force ? 0 : timelineU()); if (S.steps.length) fitBrake(S.cam); }
   applyAll(); updateBar();
 }
 function setCam(k) { S.cam = k; fitBrake(k); S.dirty = true; }
@@ -593,17 +1147,78 @@ function updateReadout() {
     el.innerHTML = rd('Gauge X (lower edge)', inch(gaugeXR(st).x + gaugeDY(st, S.p)), true) + rd('Gauge R (height)', inch(gaugeXR(st).r)) + rd('Finger', b.fingerPos === 'toe' ? 'Bottom (lower edge)' : 'Top (upper edge)') + rd('Punch', b.punch.name.split(' ').slice(0, 3).join(' ')) + rd('Die', st.ev.die ? st.ev.die.name.replace(/^Acute Die /, 'Acute ') : '\u2014') + rd('Punch stack', st.ev.stack ? shortStack(st.ev.stack) : '\u2014') + rd('Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : '\u2014') + rd('Bend angle', `${mang(st.angle).toFixed(0)}\u00b0 \u00b7 ${mang(S.p * st.angle).toFixed(0)}\u00b0 now`);
   }
 }
+function timelineU() {
+  const N = S.steps.length;
+  if (!N) return 0;
+  if (S.u != null) return clamp(S.u, 0, N);
+  if (S.view === 'part') return S.unfold ? N - S.tt : S.tt;
+  const h = S.h == null ? S.p : S.h;
+  const boxIdx = S.unfold ? (N - 1 - S.stepIdx) : S.stepIdx;
+  const localF = S.unfold ? (1 - h) : h;
+  return clamp(boxIdx + localF, 0, N);
+}
+function applyTimelineU(u) {
+  const N = S.steps.length;
+  if (!N) return;
+  S.u = clamp(u, 0, N);
+  const k = clamp(Math.floor(Math.min(S.u, N - 1e-6)), 0, N - 1);
+  const f = S.u >= N ? 1 : (S.u <= 0 ? 0 : clamp(S.u - k, 0, 1));
+  if (S.unfold) {
+    S.tt = N - S.u;
+    S.stepIdx = S.view === 'part' ? clamp(N - 1 - (S.u <= 1e-6 ? 0 : Math.ceil(S.u - 1e-6) - 1), 0, N - 1) : (N - 1 - k);
+  } else {
+    S.tt = S.u;
+    S.stepIdx = S.view === 'part' ? clamp(S.u <= 1e-6 ? 0 : Math.ceil(S.u - 1e-6) - 1, 0, N - 1) : k;
+  }
+  if (S.view === 'brake') {
+    setBrakePhase(f, k > 0);
+  } else {
+    setHead(S.unfold ? 1 - f : f);
+  }
+}
+function renderTimeline() {
+  const segs = $('tlSegs'), tl = $('timeline');
+  if (!segs || !tl || !S.model) return;
+  const order = S.unfold ? S.steps.slice().reverse() : S.steps;
+  const N = order.length;
+  tl.setAttribute('aria-valuemax', String(Math.max(1, N)));
+  segs.innerHTML = order.map((st, boxIdx) => {
+    const ev = st.ev, b = st.b;
+    const state = !ev.ok ? 'bad' : (b.soft && b.soft.length) || st.gauge ? 'warn' : 'good';
+    const tip = `${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0${b && b.punch ? ' \u00b7 ' + b.punch.name : ''}`;
+    return `<div class="tl-seg" data-k="${boxIdx}" data-i="${st.i}" data-state="${state}" title="${tip}">${boxIdx + 1}</div>`;
+  }).join('');
+}
 function updateBar() {
   if (!S.model) return;
-  const N = S.steps.length, lab = $('barLab'), sl = $('slider');
+  const N = S.steps.length, lab = $('barLab'), tl = $('timeline'), head = $('tlHead');
+  const u = timelineU();
   $('bPlay').innerHTML = S.playing ? '&#10073;&#10073;' : '&#9654;';
+  if (tl && head) {
+    const pct = N ? (u / N) * 100 : 0;
+    head.style.left = pct.toFixed(3) + '%';
+    tl.setAttribute('aria-valuenow', u.toFixed(2));
+    tl.setAttribute('aria-valuetext', `Step ${shownNum(S.stepIdx)} of ${N}`);
+    const segs = $('tlSegs');
+    if (segs) {
+      segs.querySelectorAll('.tl-seg').forEach(el => {
+        const k = +el.dataset.k, stepI = +el.dataset.i;
+        el.setAttribute('data-done', u >= k + 1 - 1e-4 ? 'true' : 'false');
+        el.setAttribute('data-active', stepI === S.stepIdx ? 'true' : 'false');
+      });
+    }
+  }
   if (S.view === 'part') {
-    sl.max = N * 1000; sl.value = (S.unfold ? N - S.tt : S.tt) * 1000 / 1;
-    sl.value = Math.round((S.unfold ? (N - S.tt) : S.tt) * 1000);
-    lab.textContent = S.unfold ? `unfolded ${(N - S.tt).toFixed(1)} of ${N}` : `formed ${S.tt.toFixed(1)} of ${N}`;
+    lab.textContent = S.unfold ? `unfolded ${(N - S.tt).toFixed(1)}/${N}` : `formed ${S.tt.toFixed(1)}/${N}`;
   } else {
-    const h = S.h == null ? S.p : S.h; sl.max = 1000; sl.value = Math.round((S.unfold ? 1 - h : h) * 1000);
-    lab.textContent = `step ${shownNum(S.stepIdx)} of ${N} \u00b7 ` + (S.p <= 0 && (S.ap == null ? 1 : S.ap) < 1 ? 'punch coming down' : `stroke ${Math.round(S.p * 100)}%`);
+    const ph = S.phase === 'trans'
+      ? (S.transStage === 'pull' ? 'pull back'
+        : S.transStage === 'in' ? 'slide in'
+        : (S.steps[S.stepIdx].flipPart ? 'flip' : S.steps[S.stepIdx].rotate ? 'rotate' : 'turn'))
+      : S.phase === 'approach' ? 'punch down'
+      : S.phase === 'lift' ? 'punch up'
+      : `${Math.round(S.p * 100)}%`;
+    lab.textContent = `step ${shownNum(S.stepIdx)}/${N} \u00b7 ${ph}`;
   }
 }
 const shownNum = i => S.unfold ? S.steps.length - i : i + 1;
@@ -615,15 +1230,10 @@ function tick(t) {
   const dt = Math.min(0.05, (t - lastT) / 1000 || 0); lastT = t;
   if (S.model && S.playing) {
     const N = S.steps.length;
-    if (S.view === 'part') {
-      const speed = 0.55, dir = S.unfold ? -1 : 1;
-      S.tt = clamp(S.tt + dir * speed * dt, 0, N);
-      S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1) || 0;
-      if ((dir > 0 && S.tt >= N) || (dir < 0 && S.tt <= 0)) S.playing = false;
-    } else {
-      const dir = S.unfold ? -1 : 1, h0 = S.h == null ? S.p : S.h; setHead(h0 + dir * 0.34 * dt);
-      if ((dir > 0 && S.h >= 1) || (dir < 0 && S.h <= 0)) S.playing = false;
-    }
+    const rate = (S.view === 'part' ? 0.65 : 0.24) * (S.speed || 1);
+    const nextU = timelineU() + rate * dt;
+    applyTimelineU(nextU);
+    if (nextU >= N) S.playing = false;
     applyAll(); updateBar();
   }
   if (controls.update() || S.dirty) { S.dirty = false;
@@ -696,6 +1306,11 @@ function stepHTML(st, label) {
   if (hitP >= 0) chips.push(`<span class="chip bad">With this gauge move the part hits the fingers at about ${Math.round(hitP * 100)}% of the bend. Move farther or faster (simulator: ${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)</span>`);
   if (mvs.d > 0 && x0 + mvs.d * IN > S.cfg.machine.rMax) chips.push(`<span class="chip bad">X ${inch(x0 + mvs.d * IN)} after the move is past the X travel of ${inch(S.cfg.machine.rMax)}</span>`);
   const ed = S.edgeDist && S.edgeDist[st.gid] != null ? S.edgeDist[st.gid] : (ev.ok ? b.R : null);
+  const partOv = readPartOverrides()[st.gid] || {};
+  const ovOff = Number(partOv.fingerOffset || b.fingerOffset || 0);
+  const ovrHtml = (!S.unfold && ev.ok) ? `<div class="step-ovr" data-gid="${st.gid}">
+    <div class="step-ovr-row"><label>Finger slide</label><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="-6.35" title="Slide fingers -0.25 in">\u22120.25"</button><span class="step-ovr-val">${ovOff ? ((ovOff > 0 ? '+' : '') + (ovOff / IN).toFixed(2) + '"') : '0.00"'}</span><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="6.35" title="Slide fingers +0.25 in">+0.25"</button>${ovOff ? `<button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="0">Reset</button>` : ''}</div>
+  </div>` : '';
   return `<div class="step" role="button" tabindex="0" data-i="${st.i}" aria-current="false">
     <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0${ed ? ` \u00b7 ${(Math.round(ed / IN * 1e4) / 1e4).toFixed(3)}" to edge` : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
     <dl class="kv">
@@ -710,7 +1325,7 @@ function stepHTML(st, label) {
       <dt>Gauge move</dt><dd class="gmv"><label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="d" value="${mvs.d.toFixed(2)}" aria-label="Gauge move distance, inches, bend ${st.gid + 1}">"</label> at <label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="v" value="${mvs.v}" aria-label="Gauge move speed, inches per minute, bend ${st.gid + 1}"> in/min</label>${mvs.user ? ` <span class="mv gmr" role="button" tabindex="0" data-g="${st.gid}" title="Back to the simulator's setting (${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)" aria-label="Reset gauge move">\u21ba</span>` : ''}</dd>
       ${b.shift ? `<dt>Part position</dt><dd><b>Slide the part to the ${b.shift} end of the tooling</b> (by eye) so the flange already bent clears the die.</dd>` : ''}
       ${b.split ? `<dt>Tool blocks</dt><dd><b>${b.toolBlocks.length} separate blocks, one under each flange.</b> Leave the gap between them empty so the walls formed earlier stand clear of the tooling.</dd>` : ''}
-    </dl>${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}</div>`;
+    </dl>${ovrHtml}${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}</div>`;
 }
 function renderSteps() {
   const el = $('paneSteps'), m = S.model; if (!m) return;
@@ -725,8 +1340,16 @@ function renderSteps() {
       : S.orderSrc ? `<p class="note">${S.orderSrc === 'proven' ? 'Using the <b>shop-proven bend order</b> for this part (the order the team has run on the brake).' : 'Using <b>your bend order</b> for this part (saved in this browser).'} Tools and back gauge are planned for this order. <button class="linkbtn" id="ordReset">Use the simulator's suggested order</button></p>`
       : '') +
     order.map((st, k) => stepHTML(st, S.unfold ? k + 1 : st.i + 1)).join('');
-  el.querySelectorAll('.step').forEach(b => { b.addEventListener('click', ev => { if (!ev.target.closest('select')) selectStep(+b.dataset.i); });
+  el.querySelectorAll('.step').forEach(b => { b.addEventListener('click', ev => { if (!ev.target.closest('select, .step-ovr, input')) selectStep(+b.dataset.i); });
     b.addEventListener('keydown', ev => { if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === b) { ev.preventDefault(); selectStep(+b.dataset.i); } }); });
+  el.querySelectorAll('.step-ovr').forEach(o => o.addEventListener('click', ev => ev.stopPropagation()));
+  el.querySelectorAll('.ov-slide').forEach(btn => btn.addEventListener('click', ev => {
+    ev.stopPropagation();
+    const gid = +btn.dataset.gid, delta = parseFloat(btn.dataset.d);
+    const cur = Number((readPartOverrides()[gid] || {}).fingerOffset || 0);
+    const nextOff = delta === 0 ? 0 : Math.round((cur + delta) * 100) / 100;
+    writeStepOverride(gid, { fingerOffset: nextOff }); toolsKey = ''; recompute(false);
+  }));
   // gauge move typed for one step: only the simulation and the warnings change, the plan stays
   el.querySelectorAll('.gmi').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation()); x.addEventListener('keydown', ev => ev.stopPropagation());
     x.addEventListener('change', () => { const gid = +x.dataset.g, st = S.steps.find(q => q.gid === gid), cur = gaugeMove(st), v = Math.max(0, parseFloat(x.value) || 0);
@@ -779,8 +1402,17 @@ function blockedNote() {
 }
 function markSteps() { document.querySelectorAll('.step').forEach(b => b.setAttribute('aria-current', +b.dataset.i === S.stepIdx ? 'true' : 'false')); }
 function selectStep(i) {
+  const N = S.steps.length;
   S.stepIdx = i; S.playing = false;
-  if (S.view === 'part') S.tt = i + 1; else { setHead(S.unfold ? 1 : 0); toolsKey = ''; fitBrake(S.cam); }
+  const boxIdx = S.unfold ? (N - 1 - i) : i;
+  if (S.view === 'part') {
+    S.u = boxIdx + 1;
+    S.tt = S.unfold ? i : (i + 1);
+  } else {
+    const readyF = boxIdx > 0 && S.rootRef && S.rootRef.length >= 3 ? TRANS_END : 0;
+    applyTimelineU(boxIdx + readyF);
+    toolsKey = ''; fitBrake(S.cam);
+  }
   applyAll(); updateBar();
 }
 
@@ -851,30 +1483,78 @@ function punchSVG(p) {
 const ptsText = p => SM.punchPoints(p).map(q => (q[0] / IN).toFixed(3) + ', ' + (q[1] / IN).toFixed(3)).join('\n');
 
 /* ---------------- tabs & controls ---------------- */
-drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSides(); applyAll(); } } });
+function captureBendcutThumb() {
+  try {
+    if (Look.real && Look.composer) Look.composer.render();
+    else renderer.render(scene, camera);
+    const src = renderer.domElement;
+    if (!src || !src.width || !src.height) return null;
+    const maxW = 512, maxH = 384;
+    const scale = Math.min(maxW / src.width, maxH / src.height, 1);
+    const w = Math.max(1, Math.round(src.width * scale));
+    const h = Math.max(1, Math.round(src.height * scale));
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    cv.getContext('2d').drawImage(src, 0, 0, w, h);
+    const dataUrl = cv.toDataURL('image/png');
+    const b64 = dataUrl.split(',')[1] || '';
+    return b64 && b64.length * 0.75 <= 256 * 1024 ? b64 : null;
+  } catch (_) {
+    return null;
+  }
+}
+drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSides(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); } } });
+bendcutTab = initBendcutTab({ SM, S, $, getFlip: () => (drawingTab ? drawingTab.flip() : true), captureThumb: captureBendcutThumb, download: downloadText });
 $('aFlip').onclick = () => { if (drawingTab && S.model) drawingTab.toggleFlip(); };
-function selectTab(n) { for (const t of ['Steps', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); }
-['Steps', 'Drawing', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
-function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { renderSteps(); if (S.view === 'brake') setHead(u ? 1 : 0); applyAll(); updateBar(); } }
+function selectTab(n) { for (const t of ['Steps', 'Drawing', 'Bendcut', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); if (n === 'Bendcut' && bendcutTab) bendcutTab.show(); }
+['Steps', 'Drawing', 'Bendcut', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
+function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { S.u = clamp(S.steps.length - timelineU(), 0, S.steps.length); renderSteps(); renderTimeline(); applyTimelineU(S.u); applyAll(); updateBar(); } }
 $('bPlay').onclick = () => {
   if (!S.model) return; const N = S.steps.length;
   if (S.playing) { S.playing = false; updateBar(); return; }
-  if (S.view === 'part') { if (!S.unfold && S.tt >= N - 1e-6) S.tt = 0; if (S.unfold && S.tt <= 1e-6) S.tt = N; }
-  else { const h = S.h == null ? S.p : S.h; if (!S.unfold && h >= 1) setHead(0); if (S.unfold && h <= 0) setHead(1); }
+  if (timelineU() >= N - 1e-4) applyTimelineU(0);
   S.playing = true; updateBar();
 };
 function stepBy(d) {
   if (!S.model) return; const N = S.steps.length;
-  const i = S.view === 'part' ? clamp(Math.round(S.tt) + (S.unfold ? -d : d), 0, N) : null;
-  if (S.view === 'part') { S.tt = i; S.stepIdx = clamp(i - 1, 0, N - 1); S.playing = false; applyAll(); updateBar(); }
-  else { const k = clamp(S.stepIdx + (S.unfold ? -d : d), 0, N - 1); selectStep(k); }
+  if (S.view === 'part') {
+    const nextU = clamp(Math.round(timelineU()) + d, 0, N);
+    S.playing = false; applyTimelineU(nextU); applyAll(); updateBar();
+  } else {
+    const k = clamp(S.stepIdx + (S.unfold ? -d : d), 0, N - 1); selectStep(k);
+  }
 }
 $('bPrev').onclick = () => stepBy(-1); $('bNext').onclick = () => stepBy(1);
-$('slider').addEventListener('input', e => {
-  if (!S.model) return; S.playing = false; const N = S.steps.length, v = +e.target.value / 1000;
-  if (S.view === 'part') { S.tt = S.unfold ? N - v : v; S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1); } else { setHead(S.unfold ? 1 - v : v); }
-  applyAll(); updateBar();
-});
+if ($('speedSel')) $('speedSel').addEventListener('change', e => { S.speed = parseFloat(e.target.value) || 1; });
+{
+  const tl = $('timeline');
+  if (tl) {
+    let dragging = false;
+    const scrub = ev => {
+      if (!S.model || !S.steps.length) return;
+      const r = tl.getBoundingClientRect();
+      if (r.width <= 0) return;
+      const frac = clamp((ev.clientX - r.left) / r.width, 0, 1);
+      S.playing = false;
+      applyTimelineU(frac * S.steps.length);
+      applyAll(); updateBar();
+    };
+    tl.addEventListener('pointerdown', ev => {
+      dragging = true;
+      if (tl.setPointerCapture) tl.setPointerCapture(ev.pointerId);
+      scrub(ev);
+    });
+    tl.addEventListener('pointermove', ev => { if (dragging) scrub(ev); });
+    const endDrag = () => { dragging = false; };
+    tl.addEventListener('pointerup', endDrag);
+    tl.addEventListener('pointercancel', endDrag);
+    tl.addEventListener('keydown', ev => {
+      if (!S.model) return;
+      if (ev.key === 'Home') { ev.preventDefault(); S.playing = false; applyTimelineU(0); applyAll(); updateBar(); }
+      else if (ev.key === 'End') { ev.preventDefault(); S.playing = false; applyTimelineU(S.steps.length); applyAll(); updateBar(); }
+    });
+  }
+}
 addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
 
 /* file input, default part, drag and drop */
@@ -884,7 +1564,8 @@ const SAMPLES = [
   { file: 'samples/SMP_Side.stp', label: 'SMP side (5 bends)' },
   { file: 'samples/AB_Pivot_SidePlate.stp', label: 'AB Pivot side plate' },
   { file: 'samples/ElevatorSupport_InnerBracket.stp', label: 'Elevator support inner bracket' },
-  { file: 'samples/GE-26507__Tower_Brace.stp', label: 'GE-26507 Tower Brace (FIRST field part)' }];
+  { file: 'samples/GE-26507__Tower_Brace.stp', label: 'GE-26507 Tower Brace (FIRST field part)' },
+  { file: 'samples/118_UB_Rear.stp', label: 'UB rear (11 bends)' }];
 const DEFAULT_PART = { file: SAMPLES[0].file, name: SAMPLES[0].file.split('/').pop() };
 { const sel = $('sampleSel'); if (sel) { sel.innerHTML = '<option value="">Sample parts</option>' + SAMPLES.map((x, i) => `<option value="${i}">${x.label}</option>`).join('');
   sel.addEventListener('change', () => { const x = SAMPLES[+sel.value]; sel.value = ''; if (!x || !S.occt) return;

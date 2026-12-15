@@ -275,14 +275,31 @@ SM.analyze = function (mesh, cfg) {
   const used = new Set(); pieces.forEach(p => { used.add(p.panelA); used.add(p.panelB); });
   let rootId = [...used].sort((a, b) => panels[b].area - panels[a].area)[0];
   const adj = panels.map(() => []); pieces.forEach(p => { adj[p.panelA].push(p); adj[p.panelB].push(p); });
-  const seen = new Set([rootId]), queue = [rootId], edges = [], treePieces = new Set();
+  const seen = new Set([rootId]), queue = [rootId], edges = [], treePieces = new Set(), pairEdges = new Map();
   while (queue.length) {
     const cur = queue.shift();
     for (const pc of adj[cur]) {
       const other = pc.panelA === cur ? pc.panelB : pc.panelA;
-      if (seen.has(other)) continue;
+      const pk = Math.min(cur, other) + ':' + Math.max(cur, other);
+      if (seen.has(other)) {
+        const existing = pairEdges.get(pk);
+        if (existing) {
+          for (const e of existing) {
+            if (!treePieces.has(pc.id) && coaxial(e.piece.inner, pc.inner) && Math.abs(e.piece.theta - pc.theta) < 0.02 && dot(e.piece.inner.midDir, pc.inner.midDir) > 0.99) {
+              e.pieces.push(pc);
+              if ((pc.inner.zmax - pc.inner.zmin) > (e.piece.inner.zmax - e.piece.inner.zmin)) e.piece = pc;
+              treePieces.add(pc.id);
+              break;
+            }
+          }
+        }
+        continue;
+      }
       seen.add(other); queue.push(other); treePieces.add(pc.id);
-      edges.push({ i: edges.length, piece: pc, parent: cur, child: other, parentEnd: pc.panelA === cur ? 0 : 1 });
+      const e = { i: edges.length, piece: pc, pieces: [pc], parent: cur, child: other, parentEnd: pc.panelA === cur ? 0 : 1 };
+      edges.push(e);
+      if (!pairEdges.has(pk)) pairEdges.set(pk, []);
+      pairEdges.get(pk).push(e);
     }
   }
   const extra = pieces.filter(p => !treePieces.has(p.id));
@@ -299,13 +316,45 @@ SM.analyze = function (mesh, cfg) {
 function assignZones(m, P, Nn, key) {
   const nV = m.nV, zT = new Int8Array(nV).fill(-1), zI = new Int32Array(nV).fill(-1);
   const hash = new Map();
-  const put = (v, type, id) => { zT[v] = type; zI[v] = id; hash.set(key(P(v)), [type, id]); };
+  const put = (v, type, id) => {
+    zT[v] = type; zI[v] = id;
+    const k = key(P(v));
+    let arr = hash.get(k);
+    if (!arr) { arr = []; hash.set(k, arr); }
+    for (let i = 0; i < arr.length; i++) if (arr[i][0] === type && arr[i][1] === id) return;
+    arr.push([type, id]);
+  };
   m.panels.forEach(pn => pn.faces.forEach(f => f.vs.forEach(v => put(v, 0, pn.id))));
   m.pieces.forEach(pc => { pc.inner.vs.forEach(v => put(v, 1, pc.id)); pc.outers.forEach(o => o.vs.forEach(v => put(v, 1, pc.id))); });
   const loose = [];
-  for (const f of m.faces) for (const v of f.vs) if (zT[v] < 0) {
-    const h = hash.get(key(P(v)));
-    if (h) { zT[v] = h[0]; zI[v] = h[1]; } else loose.push(v);
+  for (const f of m.faces) {
+    let anyUnassigned = false;
+    for (let i = 0; i < f.vs.length; i++) if (zT[f.vs[i]] < 0) { anyUnassigned = true; break; }
+    if (!anyUnassigned) continue;
+    const counts = new Map();
+    const cands = new Array(f.vs.length);
+    for (let i = 0; i < f.vs.length; i++) {
+      const arr = hash.get(key(P(f.vs[i])));
+      cands[i] = arr || null;
+      if (arr) {
+        for (let j = 0; j < arr.length; j++) {
+          const zk = arr[j][0] + ':' + arr[j][1];
+          counts.set(zk, (counts.get(zk) || 0) + 1);
+        }
+      }
+    }
+    for (let i = 0; i < f.vs.length; i++) {
+      const v = f.vs[i];
+      if (zT[v] >= 0) continue;
+      const arr = cands[i];
+      if (!arr) { loose.push(v); continue; }
+      let best = arr[0], bestCount = -1;
+      for (let j = 0; j < arr.length; j++) {
+        const c = counts.get(arr[j][0] + ':' + arr[j][1]) || 0;
+        if (c > bestCount) { bestCount = c; best = arr[j]; }
+      }
+      zT[v] = best[0]; zI[v] = best[1];
+    }
   }
   // geometric fallback
   for (const v of loose) {
@@ -328,9 +377,11 @@ function assignZones(m, P, Nn, key) {
  *  Kinematics: given K-factor build per-edge frames, per-vertex bend coords
  * ===================================================================== */
 SM.buildKinematics = function (m, K) {
-  m._dpose = null; m._dhit = null;   // posed copies and last hit points kept by the collision check
   const pos = m.mesh.pos; const P = i => [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]];
   m.K = K;
+  m._planCache = null;
+  m._gpose = null;
+  m._uniq = null;
   for (const e of m.edges) {
     const I = e.piece.inner, th = e.piece.theta;
     const ax0 = e.piece.ax, eA = e.piece.eA, eB = e.piece.eB;
@@ -343,7 +394,8 @@ SM.buildKinematics = function (m, K) {
     e.FcInv = minv(frame(O0, add(mul(u, Math.cos(th)), mul(nc, Math.sin(th))), sub(mul(nc, Math.cos(th)), mul(u, Math.sin(th))), ax));
   }
   const nV = m.nV; m.bF = new Float32Array(nV); m.bEps = new Float32Array(nV); m.bW = new Float32Array(nV);
-  m.edgeOfPiece = new Map(m.edges.map(e => [e.piece.id, e]));
+  m.edgeOfPiece = new Map();
+  for (const e of m.edges) for (const pc of (e.pieces || [e.piece])) m.edgeOfPiece.set(pc.id, e);
   for (let v = 0; v < nV; v++) {
     if (m.zT[v] !== 1) continue;
     const e = m.edgeOfPiece.get(m.zI[v]); if (!e) continue;
@@ -389,41 +441,89 @@ SM.panelTransforms = function (m, s) {
 };
 
 /* pose the whole mesh; returns {pos, nor, T}.  `s` = per-edge fraction */
-SM.poseMesh = function (m, s, outPos, outNor, subset) {
+SM.poseMesh = function (m, s, outPos, outNor, subset, skipNor) {
   const T = SM.panelTransforms(m, s), pos = m.mesh.pos, nor = m.mesh.nor, nV = m.nV;
-  const op = outPos || new Float32Array(nV * 3), on = outNor || new Float32Array(nV * 3);
-  const cache = m.edges.map(e => { const al = Math.max(s[e.i] * e.theta, 1e-6); return { al, rho: e.BA / al }; });
+  const op = outPos || new Float32Array(nV * 3), on = skipNor ? null : (outNor || new Float32Array(nV * 3));
+  const needNor = !subset && !skipNor;
+  const nE = m.edges.length;
+  const cacheAl = new Float64Array(nE), cacheRho = new Float64Array(nE);
+  for (let i = 0; i < nE; i++) { const al = Math.max(s[i] * m.edges[i].theta, 1e-6); cacheAl[i] = al; cacheRho[i] = m.edges[i].BA / al; }
   const cnt = subset ? subset.length : nV;
+  const zT = m.zT, zI = m.zI, edgeOfPiece = m.edgeOfPiece, bF = m.bF, bEps = m.bEps, bW = m.bW, pieces = m.pieces, root = m.root;
   for (let k = 0; k < cnt; k++) {
     const v = subset ? subset[k] : k;
-    const p = [pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]];
-    let q, nn = null;
-    if (m.zT[v] === 1 && m.edgeOfPiece.has(m.zI[v])) {
-      const e = m.edgeOfPiece.get(m.zI[v]), ca = cache[e.i], f = m.bF[v];
-      q = mapp(T[e.parent], pointAt(e, f * ca.al, ca.rho, m.bEps[v], m.bW[v]));
-      if (!subset) nn = mrot(T[e.parent], rodrigues([nor[3 * v], nor[3 * v + 1], nor[3 * v + 2]], e.ax, f * (ca.al - e.theta)));
+    const v3 = 3 * v, px = pos[v3], py = pos[v3 + 1], pz = pos[v3 + 2];
+    if (zT[v] === 1 && edgeOfPiece.has(zI[v])) {
+      const e = edgeOfPiece.get(zI[v]), ei = e.i, al = cacheAl[ei], rho = cacheRho[ei], f = bF[v];
+      const phi = f * al, s2 = Math.sin(phi * 0.5), omc = 2 * s2 * s2, c = Math.cos(phi), sn = Math.sin(phi);
+      const eps = bEps[v], w = bW[v], a = rho * omc + eps * c, b = (rho - eps) * sn;
+      const gx = e.E[0] + e.nc[0] * a + e.u[0] * b + e.ax[0] * w;
+      const gy = e.E[1] + e.nc[1] * a + e.u[1] * b + e.ax[1] * w;
+      const gz = e.E[2] + e.nc[2] * a + e.u[2] * b + e.ax[2] * w;
+      const Tp = T[e.parent];
+      op[v3] = Tp[0] * gx + Tp[1] * gy + Tp[2] * gz + Tp[3];
+      op[v3 + 1] = Tp[4] * gx + Tp[5] * gy + Tp[6] * gz + Tp[7];
+      op[v3 + 2] = Tp[8] * gx + Tp[9] * gy + Tp[10] * gz + Tp[11];
+      if (needNor) {
+        const nn = mrot(Tp, rodrigues([nor[v3], nor[v3 + 1], nor[v3 + 2]], e.ax, f * (al - e.theta)));
+        on[v3] = nn[0]; on[v3 + 1] = nn[1]; on[v3 + 2] = nn[2];
+      }
     } else {
-      const pi = m.zT[v] === 0 ? m.zI[v] : (m.pieces[m.zI[v]] ? m.pieces[m.zI[v]].panelA : m.root);
-      q = mapp(T[pi], p); if (!subset) nn = mrot(T[pi], [nor[3 * v], nor[3 * v + 1], nor[3 * v + 2]]);
+      const pi = zT[v] === 0 ? zI[v] : (pieces[zI[v]] ? pieces[zI[v]].panelA : root);
+      const Tp = T[pi];
+      op[v3] = Tp[0] * px + Tp[1] * py + Tp[2] * pz + Tp[3];
+      op[v3 + 1] = Tp[4] * px + Tp[5] * py + Tp[6] * pz + Tp[7];
+      op[v3 + 2] = Tp[8] * px + Tp[9] * py + Tp[10] * pz + Tp[11];
+      if (needNor) {
+        const nx = nor[v3], ny = nor[v3 + 1], nz = nor[v3 + 2];
+        on[v3] = Tp[0] * nx + Tp[1] * ny + Tp[2] * nz;
+        on[v3 + 1] = Tp[4] * nx + Tp[5] * ny + Tp[6] * nz;
+        on[v3 + 2] = Tp[8] * nx + Tp[9] * ny + Tp[10] * nz;
+      }
     }
-    op[3 * v] = q[0]; op[3 * v + 1] = q[1]; op[3 * v + 2] = q[2];
-    if (nn) { on[3 * v] = nn[0]; on[3 * v + 1] = nn[1]; on[3 * v + 2] = nn[2]; }
   }
   return { pos: op, nor: on, T };
 };
 
 /* flat-pattern size (min-area bounding rectangle in the root plane) + per-bend table */
+function convexHull2D(pts) {
+  const n = pts.length;
+  if (n <= 3) return pts;
+  const s = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross2 = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (let i = 0; i < n; i++) {
+    while (lower.length >= 2 && cross2(lower[lower.length - 2], lower[lower.length - 1], s[i]) <= 0) lower.pop();
+    lower.push(s[i]);
+  }
+  const upper = [];
+  for (let i = n - 1; i >= 0; i--) {
+    while (upper.length >= 2 && cross2(upper[upper.length - 2], upper[upper.length - 1], s[i]) <= 0) upper.pop();
+    upper.push(s[i]);
+  }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
 SM.flatInfo = function (m) {
   const pose = SM.poseMesh(m, m.edges.map(() => 0));
   const up = m.up, e1 = norm(cross(up, Math.abs(up[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0])), e2 = cross(up, e1);
-  const pts = []; for (let v = 0; v < m.nV; v++) pts.push([dot([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]], e1), dot([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]], e2)]);
+  const ug = SM.uniqueGeom(m), uV = ug.uniqV, P = pose.pos;
+  const pts = new Array(uV.length);
+  let zmin = 1e18, zmax = -1e18;
+  for (let i = 0; i < uV.length; i++) {
+    const v3 = 3 * uV[i], x = P[v3], y = P[v3 + 1], z = P[v3 + 2];
+    pts[i] = [x * e1[0] + y * e1[1] + z * e1[2], x * e2[0] + y * e2[1] + z * e2[2]];
+    const dz = x * up[0] + y * up[1] + z * up[2];
+    if (dz < zmin) zmin = dz;
+    if (dz > zmax) zmax = dz;
+  }
+  const hull = convexHull2D(pts);
   let best = null;
   for (let a = 0; a < 90; a += 0.5) {
     const c = Math.cos(a * D2R), s = Math.sin(a * D2R); let x0 = 1e18, x1 = -1e18, y0 = 1e18, y1 = -1e18;
-    for (const p of pts) { const x = p[0] * c + p[1] * s, y = -p[0] * s + p[1] * c; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    for (let i = 0; i < hull.length; i++) { const p = hull[i], x = p[0] * c + p[1] * s, y = -p[0] * s + p[1] * c; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
     const A = (x1 - x0) * (y1 - y0); if (!best || A < best.A - 1e-6) best = { A, w: x1 - x0, h: y1 - y0, a };
   }
-  let zmin = 1e18, zmax = -1e18; for (let v = 0; v < m.nV; v++) { const z = dot([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]], up); zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); }
   return { width: Math.max(best.w, best.h), height: Math.min(best.w, best.h), flatThickness: zmax - zmin, pose };
 };
 
@@ -432,7 +532,7 @@ SM.bendTable = function (m, cfg) {
     const th = g.theta, r = g.r, t = m.t, K = m.K;
     const BA = th * (r + K * t), osb = (r + t) * Math.tan(th / 2), BD = 2 * osb - BA;
     // bend length = union of axial extents of the group's pieces
-    let L = 0; g.edges.forEach(e => { L += e.piece.inner.zmax - e.piece.inner.zmin; });
+    let L = 0; g.edges.forEach(e => { for (const pc of (e.pieces || [e.piece])) L += pc.inner.zmax - pc.inner.zmin; });
     return { group: g.id, angle: th * R2D, radius: r, bendAllowance: BA, bendDeduction: BD, length: L, dir: g.dir, outsideSetback: osb, pieces: g.edges.length };
   });
 };
@@ -460,6 +560,134 @@ const polyArea2 = poly => { let a = 0; for (let i = 0; i < poly.length; i++) { c
 function pip(poly, y, z) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > z) !== (b[1] > z) && y < (b[0] - a[0]) * (z - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; }
 function distEdges(poly, y, z) { let d = 1e18; for (let i = 0; i < poly.length; i++) { const a = poly[i], b = poly[(i + 1) % poly.length], ex = b[0] - a[0], ez = b[1] - a[1], l2 = ex * ex + ez * ez; let t = l2 ? ((y - a[0]) * ex + (z - a[1]) * ez) / l2 : 0; t = Math.max(0, Math.min(1, t)); d = Math.min(d, Math.hypot(y - a[0] - t * ex, z - a[1] - t * ez)); } return d; }
 function inside(poly, y, z, margin) { return pip(poly, y, z) && distEdges(poly, y, z) > margin; }
+function compilePoly(poly) {
+  const n = poly.length;
+  const ay = new Float64Array(n), az = new Float64Array(n), by = new Float64Array(n), bz = new Float64Array(n);
+  const ex = new Float64Array(n), ez = new Float64Array(n), invL2 = new Float64Array(n), slope = new Float64Array(n);
+  let minY = 1e18, maxY = -1e18, minZ = 1e18, maxZ = -1e18;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i], b = poly[(i + 1) % n];
+    ay[i] = a[0]; az[i] = a[1]; by[i] = b[0]; bz[i] = b[1];
+    ex[i] = b[0] - a[0]; ez[i] = b[1] - a[1];
+    const l2 = ex[i] * ex[i] + ez[i] * ez[i];
+    invL2[i] = l2 ? 1 / l2 : 0;
+    slope[i] = Math.abs(ez[i]) > 1e-18 ? ex[i] / ez[i] : 0;
+    if (a[0] < minY) minY = a[0]; if (a[0] > maxY) maxY = a[0];
+    if (a[1] < minZ) minZ = a[1]; if (a[1] > maxZ) maxZ = a[1];
+  }
+  return { n, ay, az, by, bz, ex, ez, invL2, slope, minY, maxY, minZ, maxZ };
+}
+function _pipAndDistSq(cp, y, z) {
+  const n = cp.n, ay = cp.ay, az = cp.az, by = cp.by, bz = cp.bz, ex = cp.ex, ez = cp.ez, invL2 = cp.invL2;
+  let c = false, md2 = 1e18;
+  for (let i = 0; i < n; i++) {
+    if ((az[i] > z) !== (bz[i] > z) && y < cp.slope[i] * (z - az[i]) + ay[i]) c = !c;
+    let t = (y - ay[i]) * ex[i] + (z - az[i]) * ez[i];
+    if (t <= 0) t = 0;
+    else { const il2 = invL2[i]; if (!il2) t = 0; else { t *= il2; if (t > 1) t = 1; } }
+    const dy = y - ay[i] - t * ex[i], dz = z - az[i] - t * ez[i], d2 = dy * dy + dz * dz;
+    if (d2 < md2) md2 = d2;
+  }
+  return c ? md2 : -md2;
+}
+function buildPolyGrid(cp, marginSq) {
+  const span = Math.max(cp.maxY - cp.minY, cp.maxZ - cp.minZ);
+  const h = span > 250 ? 2 : 0.5, invH = 1 / h;
+  const ny = Math.floor((cp.maxY - cp.minY) * invH) + 1;
+  const nz = Math.floor((cp.maxZ - cp.minZ) * invH) + 1;
+  const data = new Uint8Array(ny * nz);
+  const margin = Math.sqrt(marginSq), cellDiag = Math.SQRT1_2 * h + 1e-4;
+  const pad = margin + cellDiag, padSq = pad * pad;
+  const minY = cp.minY, minZ = cp.minZ;
+  for (let iy = 0; iy < ny; iy++) {
+    const cy = minY + (iy + 0.5) * h, row = iy * nz;
+    for (let iz = 0; iz < nz; iz++) {
+      const cz = minZ + (iz + 0.5) * h;
+      const r = _pipAndDistSq(cp, cy, cz);
+      if (Math.abs(r) <= padSq) data[row + iz] = 254;
+      else if (r > 0) data[row + iz] = 255;
+      else {
+        const safeR = Math.sqrt(-r) - pad;
+        data[row + iz] = safeR > 0 ? Math.min(253, (safeR * 2) | 0) : 0;
+      }
+    }
+  }
+  return { invH, ny, nz, minY, minZ, data };
+}
+function insideFast(cp, y, z, marginSq) {
+  if (y < cp.minY || y > cp.maxY || z < cp.minZ || z > cp.maxZ) return false;
+  let gr = marginSq === 0.1225 ? cp._g12 : (marginSq === 0.25 ? cp._g25 : null);
+  if (!gr && (marginSq === 0.1225 || marginSq === 0.25)) {
+    cp._calls = (cp._calls || 0) + 1;
+    if (cp._calls >= 8) {
+      gr = buildPolyGrid(cp, marginSq);
+      if (marginSq === 0.1225) cp._g12 = gr; else cp._g25 = gr;
+    }
+  }
+  if (gr) {
+    const iy = ((y - gr.minY) * gr.invH) | 0, iz = ((z - gr.minZ) * gr.invH) | 0;
+    if (iy >= 0 && iy < gr.ny && iz >= 0 && iz < gr.nz) {
+      const gv = gr.data[iy * gr.nz + iz];
+      if (gv !== 254) return gv === 255;
+    }
+  }
+  const n = cp.n, ay = cp.ay, az = cp.az, by = cp.by, bz = cp.bz;
+  let c = false;
+  for (let i = 0; i < n; i++) {
+    if ((az[i] > z) !== (bz[i] > z) && y < cp.slope[i] * (z - az[i]) + ay[i]) c = !c;
+  }
+  if (!c) return false;
+  const ex = cp.ex, ez = cp.ez, invL2 = cp.invL2;
+  for (let i = 0; i < n; i++) {
+    let t = (y - ay[i]) * ex[i] + (z - az[i]) * ez[i];
+    if (t <= 0) t = 0;
+    else {
+      const il2 = invL2[i];
+      if (!il2) t = 0;
+      else { t *= il2; if (t > 1) t = 1; }
+    }
+    const dy = y - ay[i] - t * ex[i], dz = z - az[i] - t * ez[i];
+    if (dy * dy + dz * dz <= marginSq) return false;
+  }
+  return true;
+}
+function pipFast(cp, y, z) {
+  if (y < cp.minY || y > cp.maxY || z < cp.minZ || z > cp.maxZ) return false;
+  const n = cp.n, ay = cp.ay, az = cp.az, bz = cp.bz;
+  let c = false;
+  for (let i = 0; i < n; i++) {
+    if ((az[i] > z) !== (bz[i] > z) && y < cp.slope[i] * (z - az[i]) + ay[i]) c = !c;
+  }
+  return c;
+}
+const _FRAME_CP = compilePoly((() => {
+  const P = [[12.7, -335.0], [12.7, -68.3]];
+  for (let i = 0; i <= 8; i++) { const a = -Math.PI / 2 - Math.PI / 2 * i / 8; P.push([-(-87.1 + 50.8 * Math.cos(a)), (12.7 + 50.8 * Math.sin(a)) - 30.2]); }
+  for (let i = 0; i <= 8; i++) { const a = Math.PI - Math.PI / 2 * i / 8; P.push([-(-87.1 + 50.8 * Math.cos(a)), (146.0 + 50.8 * Math.sin(a)) - 30.2]); }
+  P.push([33.2, 166.6], [33.2, 268.2], [393.7, 268.2], [393.7, -335.0]);
+  return P;
+})());
+const _HOLDER_MOUNT_CP = compilePoly([[6.3, 119.7], [18.9, 119.7], [18.9, 184.4], [-9.2, 184.4], [-9.2, 159.0], [-3.7, 159.0], [-3.7, 154.5], [-2.6, 154.5], [-2.6, 135.5], [6.3, 135.5]]);
+const _CP_CACHE = new WeakMap();
+const _DIE_CP_CACHE = new Map();
+const _PUNCH_CP_CACHE = new Map();
+function getCompiledPoly(poly) {
+  let cp = _CP_CACHE.get(poly);
+  if (!cp) { cp = compilePoly(poly); _CP_CACHE.set(poly, cp); }
+  return cp;
+}
+function getDieCompiled(die) {
+  const k = die.points ? die.id + ':' + die.points.length : `${die.id}|${die.v}|${die.angle}|${die.width}|${die.height}`;
+  let cp = _DIE_CP_CACHE.get(k);
+  if (!cp) { const pts = SM.dieProfile(die); cp = compilePoly(pts); cp.pts = pts; _DIE_CP_CACHE.set(k, cp); }
+  return cp;
+}
+function getPunchCompiled(pu) {
+  const k = pu.points ? `${pu.id}|${pu.reliefBack ? 1 : 0}|${pu.throat ? 1 : 0}|p` : `${pu.id}|${pu.angle}|${pu.maxHalfWidth}|${pu.height}|${pu.tipRadius}|${pu.throat || 0}|${pu.reliefBack ? 1 : 0}`;
+  let cp = _PUNCH_CP_CACHE.get(k);
+  if (!cp) { const pts = SM.punchPoints(pu); cp = compilePoly(pts); cp.pts = pts; _PUNCH_CP_CACHE.set(k, cp); }
+  return cp;
+}
 SM._inside = inside;
 
 SM.dieProfile = function (d) { // (y,z) polygon of die material; shoulders at z=0
@@ -488,10 +716,13 @@ SM.collisionSample = function (m, maxN) {
 
 /* Pose the part in the brake for bend-group `g`, with set `formed` (Set of group ids already folded),
  * progress sg in [0,1], side flip (0/1).  Returns brake-frame positions for the vertex list `vl`. */
-SM.brakePose = function (m, g, formed, sg, flip, cfgDie, vl, extraSpringback) {
+SM.brakePose = function (m, g, formed, sg, flip, cfgDie, vl, extraSpringback, skipNor, poseSubset) {
   const s = m.edges.map(e => (formed.has(e.group) ? 1 : 0));
   g.edges.forEach(e => { s[e.i] = sg; });
-  const pose = vl.length ? SM.poseMesh(m, s, m._tp || (m._tp = new Float32Array(m.nV * 3)), m._tn || (m._tn = new Float32Array(m.nV * 3)), vl) : SM.poseMesh(m, s), e0 = g.edges[0], Tp = pose.T[e0.parent];
+  const pose = vl.length
+    ? SM.poseMesh(m, s, m._tp || (m._tp = new Float32Array(m.nV * 3)), m._tn || (m._tn = new Float32Array(m.nV * 3)), vl, true)
+    : SM.poseMesh(m, s, m._tpFull || (m._tpFull = new Float32Array(m.nV * 3)), skipNor ? null : (m._tnFull || (m._tnFull = new Float32Array(m.nV * 3))), poseSubset || null, !!skipNor);
+  const e0 = g.edges[0], Tp = pose.T[e0.parent];
   const al = Math.max(sg * e0.theta, 1e-6), rho = e0.BA / al, half = al / 2, ch = Math.cos(half), sh = Math.sin(half);
   const O = pointAt(e0, half, rho, 0, 0), u = add(mul(e0.u, ch), mul(e0.nc, sh)), nn = sub(mul(e0.nc, ch), mul(e0.u, sh));
   const Fmid = mmul(Tp, frame(O, u, nn, e0.ax));
@@ -504,7 +735,16 @@ SM.brakePose = function (m, g, formed, sg, flip, cfgDie, vl, extraSpringback) {
   const sgn = flip ? -1 : 1;
   const toBrake = p => { const q = mapp(inv, p); return [sgn * q[2], sgn * q[0], q[1] + zOrigin]; };
   const toBrakeDir = d => { const q = mrot(inv, d); return [sgn * q[2], sgn * q[0], q[1]]; };
-  const pts = vl.map(v => toBrake([pose.pos[3 * v], pose.pos[3 * v + 1], pose.pos[3 * v + 2]]));
+  const pts = new Array(vl.length);
+  const posArr = pose.pos;
+  for (let i = 0; i < vl.length; i++) {
+    const v3 = 3 * vl[i], px = posArr[v3], py = posArr[v3 + 1], pz = posArr[v3 + 2];
+    pts[i] = [
+      sgn * (inv[8] * px + inv[9] * py + inv[10] * pz + inv[11]),
+      sgn * (inv[0] * px + inv[1] * py + inv[2] * pz + inv[3]),
+      inv[4] * px + inv[5] * py + inv[6] * pz + inv[7] + zOrigin,
+    ];
+  }
   return { pts, zOrigin, innerApexZ: zOrigin + K * t, pose, toBrake, toBrakeDir, rise, inv, sgn };
 };
 
@@ -535,12 +775,18 @@ SM.FRAME = (() => {
 SM.frameHit = function (dx, y, z, H, bt) {
   const F = SM.FRAME, ax = Math.abs(dx), zb = z + H;   // zb: height above the top of the T-slot base
   if (ax < 420.29 && Math.abs(y) < F.plateHalf - 0.35 && zb < -bt + 0.35 && zb > -bt - F.plateDepth) return 'the machine bed plate under the T-slot base';
-  if (ax > F.xIn + 0.35 && ax < F.xOut - 0.35 && y > F.plateHalf && zb < 268.2 && zb > -335 && inside(F.poly, y, zb, 0.35)) return 'the machine side frame (' + (dx < 0 ? 'left' : 'right') + ')';
+  if (ax > F.xIn + 0.35 && ax < F.xOut - 0.35 && y > F.plateHalf && zb < 268.2 && zb > -335 && insideFast(_FRAME_CP, y, zb, 0.1225)) return 'the machine side frame (' + (dx < 0 ? 'left' : 'right') + ')';
   return null;
 };
+const _HX_MAP = (() => {
+  const a = new Uint8Array(846), hx = [400.07, 311.17, 222.27, 133.37, 44.47, -44.43, -133.33, -222.23, -311.13, -400.03];
+  for (let i = -421; i <= 421; i++) for (let k = 0; k < 10; k++) if (Math.abs(i - hx[k]) < 9.5 + 1.1) { a[i + 422] = 1; break; }
+  return a;
+})();
 SM.holderHit = function (x, y, zt, down, off) {
   const H = SM.HOLDER; if (Math.abs(x) > H.len || zt < 75 || zt > 215 || y < -66 || y > 20) return null;
-  if (zt >= 118 && (pip(H.mount, y, zt) || (y >= H.plate[0] && y <= H.plate[1] && zt >= H.plate[2] && zt <= H.plate[3]))) return 'the punch holder';
+  if (zt >= 118 && zt <= 185 && y >= -15 && y <= 19 && (pipFast(_HOLDER_MOUNT_CP, y, zt) || (y >= H.plate[0] && y <= H.plate[1] && zt >= H.plate[2] && zt <= H.plate[3]))) return 'the punch holder';
+  if (y > 5.2 || !_HX_MAP[(x + 422) | 0]) return null;
   let near = false; for (let i = 0; i < 10; i++) if (Math.abs(x - H.handleX[i]) < H.half) { near = true; break; } if (!near) return null;
   const dz = zt - H.axisZ;
   // handles swapped for 1/4-20 button head cap screws: only the screw head (0.44 in across, 0.13 in tall) stands off the clamp plate
@@ -590,21 +836,9 @@ SM.toolStacks = function (cfg, bendLen, pool) {
     if (i === kinds.length || sum >= bendLen - 0.01) {   // once the pieces cover the bend, adding more only makes it worse
       if (!c) return; const gapRoom = (c - 1) * gapMax;
       if (sum + gapRoom + shortMax + 0.01 < bendLen) return;
-      // spread the leftover so the gap between pieces about equals the two end overhangs added together, in 1/16 in steps
-      const left = bendLen - sum; let gap = 0;
-      if (c > 1 && left > 0.01) {
-        const st = 25.4 / 16; let best = null;
-        for (let k = 0; k * st <= gapMax + 0.01; k++) {
-          const g = k * st, o = left - g * (c - 1);
-          if (o < -0.01) break; if (o > shortMax + 0.01) continue;
-          const d = Math.abs(o - g); if (!best || d < best.d - 0.01) best = { g, d };
-        }
-        if (!best) return; gap = best.g;
-      }
-      const len = sum + gap * (c - 1), short = Math.max(0, bendLen - len);
-      if (short > shortMax + 0.01) return;
+      const gap = c > 1 ? Math.min(gapMax, Math.max(0, (bendLen - sum) / (c - 1))) : 0, len = sum + gap * (c - 1), short = Math.max(0, bendLen - len);
       const parts = []; kinds.forEach((k, j) => { for (let q = 0; q < cnt[j]; q++) parts.push(k.len); });
-      const key = parts.join('+'), score = c * SM.TOOL_PIECE_COST + Math.max(0, len - bendLen) / 25.4 * SM.TOOL_EXTRA_PER_IN + (gap > 0.01 ? 0.15 : 0) + short / 25.4 * 0.8;
+      const key = parts.join('+'), score = c * SM.TOOL_PIECE_COST + Math.max(0, len - bendLen) / 25.4 * SM.TOOL_EXTRA_PER_IN + (gap > 1.5 ? 1.5 : gap > 0.01 ? 0.15 : 0) + short / 25.4 * 0.8;
       const g3 = +(gap / 25.4).toFixed(3);
       if (!seen.has(key) || seen.get(key).score > score) seen.set(key, { length: len, parts, count: c, score, gap: g3 > 0.001 ? g3 : 0 });
       return;
@@ -619,6 +853,33 @@ SM.toolStacks = function (cfg, bendLen, pool) {
 SM.toolStack = function (cfg, bendLen, pool) { const l = SM.toolStacks(cfg, bendLen, pool); return l.length ? { length: l[0].length, parts: l[0].parts, gap: l[0].gap } : null; };
 SM.shortMax = cfg => (cfg.stackShortMax != null ? cfg.stackShortMax : 0.38) * 25.4;
 
+SM.uniqueGeom = function (m) {
+  if (m._uniq) return m._uniq;
+  const pos = m.mesh.pos, nV = m.nV, zT = m.zT, zI = m.zI;
+  const canon = new Int32Array(nV), uniqV = [], mapV = new Map();
+  for (let v = 0; v < nV; v++) {
+    const v3 = 3 * v;
+    const k = zT[v] + ':' + zI[v] + ':' + pos[v3] + ',' + pos[v3 + 1] + ',' + pos[v3 + 2];
+    let c = mapV.get(k);
+    if (c === undefined) { c = v; mapV.set(k, v); uniqV.push(v); }
+    canon[v] = c;
+  }
+  const idx = m.mesh.idx, seenE = new Set(), ea = [], longEa = [];
+  for (let i = 0; i < idx.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      const a = canon[idx[i + k]], c = canon[idx[i + (k + 1) % 3]];
+      if (a === c) continue;
+      const lo = a < c ? a : c, hi = a < c ? c : a, ek = lo * 4194304 + hi;
+      if (!seenE.has(ek)) {
+        seenE.add(ek);
+        const ei = ea.length;
+        ea.push(lo, hi);
+        if (Math.hypot(pos[3 * lo] - pos[3 * hi], pos[3 * lo + 1] - pos[3 * hi + 1], pos[3 * lo + 2] - pos[3 * hi + 2]) >= 3) longEa.push(ei);
+      }
+    }
+  }
+  return (m._uniq = { canon, uniqV: Int32Array.from(uniqV), edgeList: Int32Array.from(ea), longEdges: Int32Array.from(longEa) });
+};
 SM.longEdges = function (m) {   // indices (into the edge list) of mesh edges longer than 3 mm in the flat state: points are sampled along these
   if (m._longE) return m._longE;
   const E = SM.edgeList(m), p = m.mesh.pos, r = [];
@@ -664,6 +925,7 @@ SM.fingerRef = function (P, mach, zlo, zhi) {
  * flat stretches; a stretch closer to the die qualifies when two fingers fit on it with nothing behind it (a nub) inside either finger,
  * 0.05 in to spare. Picked only when the farthest-back stretch takes just one finger. */
 SM.fingerLevel = function (P, mach, zlo, zhi, fr) {
+  if (fr.fingers.length >= 2) return null;                   // already two fingers on the farthest-back edge: keep it
   const fwid = mach.fingerWidth || 50.8, half = fwid / 2, gap = 1.27, bin = 2, minOv = 12;
   const pts = P.filter(p => p[2] <= zhi && p[2] > zlo); if (pts.length < 4) return null;
   let x0 = 1e9, x1 = -1e9; pts.forEach(p => { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; });
@@ -747,8 +1009,18 @@ SM.evaluateBend = function (m, cfg, g, formed, opts) {
   return r;
 };
 SM.evaluateStacks = function (m, cfg, g, formed, opts) {
+  const ov = cfg.stepOverrides && cfg.stepOverrides[g.id];
+  if (ov && Array.isArray(ov.stack) && ov.stack.length && !(opts && (opts.stack || opts.dieStack || opts.punchStack || opts.userP || opts.userD))) {
+    const fLen = ov.stack.reduce((a, b) => a + b, 0) * 25.4;
+    const fGap = ov.stack.length > 1 ? Math.max(0, +(ov.gap || 0)) : 0;
+    const rov = SM.evaluateBend0(m, cfg, g, formed, Object.assign({}, opts, { stack: { length: fLen, parts: ov.stack.slice(), gap: fGap } }));
+    rov.forcedOverrideStack = true;
+    return rov;
+  }
   const r = SM.evaluateBend0(m, cfg, g, formed, opts);
   if (r.ok || (opts && (opts.stack || opts.dieStack || opts.punchStack || opts.userP || opts.userD)) || !r.span) return r;
+  // If both flips already failed die-minimum leg lengths (or tonnage), another stack on the same die cannot help.
+  if (r._bothFailedCommons) return r;
   // the preferred (fewest pieces) stack does not work here: try the next ones, e.g. a shorter stack that does not overhang into the part
   const alts = SM.toolStacks(cfg, r.span, r.pool).slice(1, 6);
   for (const a of alts) { const r2 = SM.evaluateBend0(m, cfg, g, formed, { stack: { length: a.length, parts: a.parts, gap: a.gap } }); if (r2.ok) { r2.forcedStack = false; r2.altStack = true; return r2; } }
@@ -760,57 +1032,149 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   const die = cfg.dies.find(d => d.id === (cfg.forceDie || mat.die)) || cfg.dies.find(d => d.id === mat.die) || cfg.dies[0];
   const mach = cfg.machine, vl = opts.sample || (m.sample = m.sample || SM.collisionSample(m, 500));
   const thetaDeg = g.theta * R2D;
-  let Ltot = 0; g.edges.forEach(e => { Ltot += e.piece.inner.zmax - e.piece.inner.zmin; });
+  let Ltot = 0; g.edges.forEach(e => { for (const pc of (e.pieces || [e.piece])) Ltot += pc.inner.zmax - pc.inner.zmin; });
   const out = { ok: false, options: [], mat, die, length: Ltot };
   const tons = 1.42 * cfg.uts * m.t * m.t * Ltot / die.v / 8896.44; out.tons = tons;   // air-bend estimate
-  const dieP = SM.dieProfile(die);
+  const dieCP = getDieCompiled(die), dieP = dieCP.pts;
   const springDeg = mat.springback || 0, samples = [0, 0.25, 0.5, 0.75, 1.0].concat(springDeg ? [1 + springDeg / thetaDeg] : []);
-  const commons = [0, 1].map(flip => {
-    const cm = { flip, reasons: [], soft: [] };
-    const p0 = SM.brakePose(m, g, formed, 0, flip, die, vl);
-    // X extent of the bend zone of every edge in this group (all vertices, brake frame)
-    const pA = SM.brakePose(m, g, formed, 0, flip, die, []), PP = pA.pose.pos, iv = g.edges.map(() => [1e18, -1e18]);
-    for (let v = 0; v < m.nV; v++) if (m.zT[v] === 1) { const k = g.edges.findIndex(e => e.piece.id === m.zI[v]); if (k >= 0) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); if (q[0] < iv[k][0]) iv[k][0] = q[0]; if (q[0] > iv[k][1]) iv[k][1] = q[0]; } }
-    const ok = iv.filter(q => q[0] < q[1]).sort((a, b) => a[0] - b[0]);
-    let xlo, xhi;
-    if (ok.length) { xlo = ok[0][0]; xhi = Math.max(...ok.map(q => q[1])); }
-    else { const bendV = []; vl.forEach((v, i) => { if (m.zT[v] === 1 && g.edges.some(e => e.piece.id === m.zI[v])) bendV.push(p0.pts[i]); }); xlo = 1e18; xhi = -1e18; (bendV.length ? bendV : p0.pts).forEach(p => { xlo = Math.min(xlo, p[0]); xhi = Math.max(xhi, p[0]); }); ok.push([xlo, xhi]); }
-    const cl = []; ok.forEach(q => { const last = cl[cl.length - 1]; if (last && q[0] - last[1] < 3) last[1] = Math.max(last[1], q[1]); else cl.push([q[0], q[1]]); });
-    const xc = (xlo + xhi) / 2; cm.xc = xc; cm.xlo = xlo; cm.xhi = xhi; cm.clusters = cl;
-    { // flanges formed earlier that stand up/down right beyond one end of the bend line: keep the tooling from sticking out on that side
-      let wl = false, wr = false; p0.pts.forEach(p => { if (Math.abs(p[2]) > m.t + 2 && Math.abs(p[1]) < 60) { if (p[0] < xlo + 0.5 && p[0] > xlo - 40) wl = true; if (p[0] > xhi - 0.5 && p[0] < xhi + 40) wr = true; } });
-      cm.wallL = wl; cm.wallR = wr;
+
+  const pc = m._planCache || (m._planCache = { fullPose: new Map(), samplePose: new Map(), commons: new Map(), fingerBase: new Map(), bandEdges: new Map(), denseDieClean: new Set(), underData: new Map() });
+  let fKey = '';
+  if (formed && formed.size) {
+    const arr = [...formed];
+    if (arr.length > 1) arr.sort((a, b) => a - b);
+    fKey = arr.join(',');
+  }
+  const geomKey = g.id + '|' + fKey;
+  const baseKey = geomKey + '|' + die.id + '|' + die.v;
+
+  const getSamplePose = (sg, flip) => {
+    const k0 = (sg === 0 ? geomKey : baseKey) + '|' + sg;
+    let base = pc.samplePose.get(k0);
+    if (!base) {
+      const pz = SM.brakePose(m, g, formed, sg, 0, die, vl, null, true);
+      base = { pts0: pz.pts, innerApexZ: pz.innerApexZ, zOrigin: pz.zOrigin };
+      pc.samplePose.set(k0, base);
     }
-    const fr = SM.fingerRef(p0.pts.map(p => [p[0] - xc, p[1], p[2]]), mach), R = fr.R, front = fr.front, fingers = fr.fingers;
-    cm.R = R; cm.fingers = fingers; cm.frontLeg = front; cm.backLeg = R;
-    { // does the back gauge end up touching a flange that is sloped (neither flat like the sheet on the die nor standing straight up or down)?
-      // The finger then meets an edge or corner of a sloped face and the flange length comes out wrong, so the planner avoids it.
+    if (!flip) return { pts: base.pts0, innerApexZ: base.innerApexZ, zOrigin: base.zOrigin };
+    const pts1 = new Array(base.pts0.length);
+    for (let i = 0; i < base.pts0.length; i++) {
+      const p = base.pts0[i];
+      pts1[i] = [-p[0], -p[1], p[2]];
+    }
+    return { pts: pts1, innerApexZ: base.innerApexZ, zOrigin: base.zOrigin };
+  };
+
+  const ug = SM.uniqueGeom(m), uV = ug.uniqV, uE = ug.edgeList, uLE = ug.longEdges, nU = uV.length;
+
+  const getFullPose = (sg, flip) => {
+    const k0 = (sg === 0 ? geomKey : baseKey) + '|' + sg;
+    let base = pc.fullPose.get(k0);
+    if (!base) {
+      const pz = SM.brakePose(m, g, formed, sg, 0, die, [], null, true, uV);
+      const P = pz.pose.pos, nV = m.nV, M = pz.inv, zo = pz.zOrigin;
+      const X0 = new Float32Array(nV), Y0 = new Float32Array(nV), Z = new Float32Array(nV);
+      const m0 = M[0], m1 = M[1], m2 = M[2], m3 = M[3], m4 = M[4], m5 = M[5], m6 = M[6], m7 = M[7] + zo, m8 = M[8], m9 = M[9], m10 = M[10], m11 = M[11];
+      for (let ui = 0; ui < nU; ui++) {
+        const v = uV[ui], v3 = 3 * v, px = P[v3], py = P[v3 + 1], pzv = P[v3 + 2];
+        X0[v] = m8 * px + m9 * py + m10 * pzv + m11;
+        Y0[v] = m0 * px + m1 * py + m2 * pzv + m3;
+        Z[v] = m4 * px + m5 * py + m6 * pzv + m7;
+      }
+      base = { X0, Y0, Z, tip: pz.innerApexZ, zOrigin: zo, p0: { X: X0, Y: Y0, Z, tip: pz.innerApexZ, zOrigin: zo }, p1: null };
+      pc.fullPose.set(k0, base);
+    }
+    if (!flip) return base.p0;
+    if (!base.p1) {
+      const nV = m.nV, X1 = new Float32Array(nV), Y1 = new Float32Array(nV), X0 = base.X0, Y0 = base.Y0;
+      for (let ui = 0; ui < nU; ui++) { const v = uV[ui]; X1[v] = -X0[v]; Y1[v] = -Y0[v]; }
+      base.X1 = X1; base.Y1 = Y1;
+      base.p1 = { X: X1, Y: Y1, Z: base.Z, tip: base.tip, zOrigin: base.zOrigin };
+    }
+    return base.p1;
+  };
+
+  const cKey = geomKey + '|' + mach.rMax;
+  let cachedCommons = pc.commons.get(cKey);
+  if (!cachedCommons) {
+    const edgeToSlot = new Map();
+    g.edges.forEach((e, idx) => { for (const pc of (e.pieces || [e.piece])) edgeToSlot.set(pc.id, idx); });
+    const nEdge = g.edges.length;
+    cachedCommons = [0, 1].map(flip => {
+      const cm = { flip, reasons: [], soft: [] };
+      const p0 = getSamplePose(0, flip);
+      const fp0 = getFullPose(0, flip);
+      const X = fp0.X, Y = fp0.Y, Z = fp0.Z;
+      const iv = Array.from({ length: nEdge }, () => [1e18, -1e18]);
+      for (let ui = 0; ui < nU; ui++) {
+        const v = uV[ui];
+        if (m.zT[v] === 1) {
+          const k = edgeToSlot.get(m.zI[v]);
+          if (k !== undefined) {
+            const x = X[v];
+            if (x < iv[k][0]) iv[k][0] = x;
+            if (x > iv[k][1]) iv[k][1] = x;
+          }
+        }
+      }
+      const ok = iv.filter(q => q[0] < q[1]).sort((a, b) => a[0] - b[0]);
+      let xlo, xhi;
+      if (ok.length) { xlo = ok[0][0]; xhi = Math.max(...ok.map(q => q[1])); }
+      else { const bendV = []; vl.forEach((v, i) => { if (m.zT[v] === 1 && edgeToSlot.has(m.zI[v])) bendV.push(p0.pts[i]); }); xlo = 1e18; xhi = -1e18; (bendV.length ? bendV : p0.pts).forEach(p => { xlo = Math.min(xlo, p[0]); xhi = Math.max(xhi, p[0]); }); ok.push([xlo, xhi]); }
+      const cl = []; ok.forEach(q => { const last = cl[cl.length - 1]; if (last && q[0] - last[1] < 3) last[1] = Math.max(last[1], q[1]); else cl.push([q[0], q[1]]); });
+      const xc = (xlo + xhi) / 2; cm.xc = xc; cm.xlo = xlo; cm.xhi = xhi; cm.clusters = cl;
+      {
+        let wl = false, wr = false; p0.pts.forEach(p => { if (Math.abs(p[2]) > m.t + 2 && Math.abs(p[1]) < 60) { if (p[0] < xlo + 0.5 && p[0] > xlo - 40) wl = true; if (p[0] > xhi - 0.5 && p[0] < xhi + 40) wr = true; } });
+        cm.wallL = wl; cm.wallR = wr;
+      }
+      const fr = SM.fingerRef(p0.pts.map(p => [p[0] - xc, p[1], p[2]]), mach), R = fr.R, front = fr.front, fingers = fr.fingers;
+      cm.R = R; cm.fingers = fingers; cm.frontLeg = front; cm.backLeg = R;
       if (formed.size) {
         let Rf = -1e9; const band = [];
-        for (let v = 0; v < m.nV; v++) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); if (q[2] <= mach.fingerHeight && q[2] > -0.5) { band.push(v, q[1]); if (q[1] > Rf) Rf = q[1]; } }
-        const cp = new Set(); for (let k = 0; k < band.length; k += 2) { const v = band[k]; if (band[k + 1] > Rf - 1.0) cp.add(m.zT[v] === 0 ? m.zI[v] : m.pieces[m.zI[v]].panelA); }
-        { // registered on material that is still flat with this bend? (no formed bend between the gauge edge and the bend line:
-          // a folded face against the back stop stacks up the tolerance of the earlier bend)
+        for (let ui = 0; ui < nU; ui++) {
+          const v = uV[ui], z = Z[v];
+          if (z <= mach.fingerHeight && z > -0.5) {
+            const y = Y[v];
+            band.push(v, y);
+            if (y > Rf) Rf = y;
+          }
+        }
+        const cp = new Set();
+        for (let k = 0; k < band.length; k += 2) {
+          if (band[k + 1] > Rf - 1.0) {
+            const v = band[k];
+            cp.add(m.zT[v] === 0 ? m.zI[v] : m.pieces[m.zI[v]].panelA);
+          }
+        }
+        {
           const gid = g.id, island = new Set(), stk = [...cp]; stk.forEach(q => island.add(q));
           while (stk.length) { const q = stk.pop(); for (const e of m.edges) { if (formed.has(e.group) || e.group === gid) continue; const o = e.parent === q ? e.child : e.child === q ? e.parent : null; if (o != null && !island.has(o)) { island.add(o); stk.push(o); } } }
           if (!g.edges.some(e => island.has(e.parent) || island.has(e.child))) cm.foldedContact = true;
         }
         for (const pn of cp) {
-          const pts = []; for (let v = 0; v < m.nV; v++) if (m.zT[v] === 0 && m.zI[v] === pn) pts.push(pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]));
+          const pts = [];
+          for (let ui = 0; ui < nU; ui++) { const v = uV[ui]; if (m.zT[v] === 0 && m.zI[v] === pn) pts.push([X[v], Y[v], Z[v]]); }
           if (pts.length < 3) continue;
-          let c = [0, 0, 0]; pts.forEach(p => { c = add(c, p); }); c = mul(c, 1 / pts.length);
-          const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; pts.forEach(p => { const d = sub(p, c); for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i][j] += d[i] * d[j]; });
+          let c = [0, 0, 0]; pts.forEach(p => { c[0] += p[0]; c[1] += p[1]; c[2] += p[2]; }); c[0] /= pts.length; c[1] /= pts.length; c[2] /= pts.length;
+          const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; pts.forEach(p => { const dx = p[0] - c[0], dy = p[1] - c[1], dz = p[2] - c[2]; C[0][0] += dx * dx; C[0][1] += dx * dy; C[0][2] += dx * dz; C[1][1] += dy * dy; C[1][2] += dy * dz; C[2][2] += dz * dz; });
+          C[1][0] = C[0][1]; C[2][0] = C[0][2]; C[2][1] = C[1][2];
           const E = eig3(C), nrm = norm(E.vecs[0]);
           if (Math.abs(nrm[2]) < 0.9986 && Math.abs(nrm[2]) > 0.052) { cm.angledContact = true; cm.angledPanel = pn; break; }
         }
       }
-    }
-    const minFlange = die.v * 0.5 + m.t;
-    if (R < minFlange) cm.reasons.push('back leg ' + (R / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
-    if (front < minFlange) cm.reasons.push('front leg ' + (front / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
-    if (R > mach.rMax) cm.soft.push('back gauge reach ' + (R / 25.4).toFixed(2) + '" exceeds X travel ' + (mach.rMax / 25.4).toFixed(1) + '"');
-    return cm;
+      if (R > mach.rMax) cm.soft.push('back gauge reach ' + (R / 25.4).toFixed(2) + '" exceeds X travel ' + (mach.rMax / 25.4).toFixed(1) + '"');
+      return cm;
+    });
+    pc.commons.set(cKey, cachedCommons);
+  }
+  const minFlange = die.v * 0.5 + m.t;
+  const commons = cachedCommons.map(cm => {
+    const reasons = cm.reasons.slice();
+    if (cm.R < minFlange) reasons.push('back leg ' + (cm.R / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
+    if (cm.frontLeg < minFlange) reasons.push('front leg ' + (cm.frontLeg / 25.4).toFixed(2) + '" shorter than the die minimum ' + (minFlange / 25.4).toFixed(2) + '"');
+    return Object.assign({}, cm, { reasons, soft: cm.soft.slice() });
   });
+  if (commons[0].reasons.length > 0 && commons[1].reasons.length > 0) out._bothFailedCommons = true;
   // one continuous tool stack must cover the whole span of the bend line (several edges on one line, e.g. a flange at each end of a part)
   const span = Math.max(Ltot, commons[0].xhi - commons[0].xlo); out.span = span;
   const forced = opts.stack && opts.stack.length + SM.shortMax(cfg) + 0.01 >= span ? opts.stack : null;   // reuse a longer stack already in the brake (saves a tool change)
@@ -861,38 +1225,62 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
     }
     return L;
   };
+  const dieCleanSet = new Set();
   const runPunch = (pu, kinds) => {
     const res = [];
+    const punCP = getPunchCompiled(pu);
+    const puH = pu.height, puName = pu.name, puAng = pu.angle;
+    const baseH = mach.baseH || 30.23, tableHalf = (mach.tableHalf || 30) - 0.35, bedHalf = mach.bedHalf || 420.29;
+    const slotHalf = mach.slotHalf || 6.92, slotDepth = mach.slotDepth || 13.34;
+    const handlesDown = !!mach.handlesDown, handlesOff = !!mach.handlesOff;
+    const dieH = die.height, F = SM.FRAME, hLen = SM.HOLDER.len;
+    const dY0 = dieCP.minY, dY1 = dieCP.maxY, dZ0 = dieCP.minZ, dZ1 = dieCP.maxZ;
+    const pY0 = punCP.minY, pY1 = punCP.maxY, pZ0 = punCP.minZ, pZ1 = punCP.maxZ;
     commons.forEach(cm => layouts(cm).filter(l => kinds(l)).forEach(lay => {
       const op = Object.assign({}, cm, { reasons: cm.reasons.slice(), soft: cm.soft.slice(), punch: pu, xc: cm.xc, shift: lay.shift, toolOff: lay.toolOff, slack: lay.slack, split: !!lay.split, toolBlocks: lay.blocks, dieBlocks: lay.dieBlocks || null, dieAlign: lay.dieAlign || null, layoutPen: lay.pen, layout: lay });
-      if (thetaDeg > 180 - pu.angle + 3) op.reasons.push(pu.name + ' cannot form ' + thetaDeg.toFixed(0) + '° (max ' + (180 - pu.angle) + '°)');
+      if (thetaDeg > 180 - puAng + 3) op.reasons.push(puName + ' cannot form ' + thetaDeg.toFixed(0) + '° (max ' + (180 - puAng) + '°)');
       const dIv = lay.dieIntervals || lay.intervals;
+      const dIvKey = cm.flip + '|' + (dIv.length === 1 ? dIv[0][0].toFixed(2) + ',' + dIv[0][1].toFixed(2) : JSON.stringify(dIv));
+      const dieClean = dieCleanSet.has(dIvKey);
       const tcm = (Math.min(...dIv.map(q => q[0])) + Math.max(...dIv.map(q => q[1]))) / 2;   // the tool stack sits at the middle of the bed
-      let coll = null, deepest = 0; const tips = [];
+      let coll = null, deepest = 0, hadToolOnlyHit = false; const tips = [];
       for (const sg of samples) {
         if (coll) break;
-        const pz = SM.brakePose(m, g, formed, sg, cm.flip, die, vl), tip = pz.innerApexZ; deepest = Math.min(deepest, tip); tips.push(tip);
-        const pun = SM.punchProfile(pu, tip);
-        for (let i = 0; i < pz.pts.length; i++) {
-          const p = pz.pts[i];
-          { const fh = SM.frameHit(p[0] - tcm, p[1], p[2], die.height, mach.baseH || 30.23); if (fh) { coll = 'a flange hits ' + fh; break; } }
-          if (p[2] < -die.height + 0.35 && p[2] > -die.height - (mach.baseH || 30.23) && Math.abs(p[1]) < (mach.tableHalf || 30) - 0.35 && Math.abs(p[0] - tcm) < (mach.bedHalf || 420.29)) {
-            // the T-slot base the dies sit on: solid, except the slot the die tang fills (empty where no tool stands over it)
-            const inSlot = Math.abs(p[1]) < (mach.slotHalf || 6.92) && p[2] > -die.height - (mach.slotDepth || 13.34);
-            let under = false; if (inSlot) for (let q = 0; q < dIv.length; q++) if (p[0] >= dIv[q][0] && p[0] <= dIv[q][1]) { under = true; break; }
-            if (!under) { coll = 'a formed flange hangs into the T-slot base that holds the dies'; break; }
+        const pz = getSamplePose(sg, cm.flip), tip = pz.innerApexZ; deepest = Math.min(deepest, tip); tips.push(tip);
+        const pts = pz.pts, nPts = pts.length;
+        const hZ0 = 75 + tip + puH - 119.9, hZ1 = 215 + tip + puH - 119.9;
+        const pz0 = pZ0 + tip, pz1 = pZ1 + tip;
+        for (let i = 0; i < nPts; i++) {
+          const p = pts[i], px = p[0], py = p[1], pzv = p[2];
+          const dx = px - tcm, adx = dx < 0 ? -dx : dx;
+          if (!dieClean) {
+            if (adx > F.xIn + 0.35 && adx < F.xOut - 0.35 && py > F.plateHalf && pzv + dieH < 268.2 && pzv + dieH > -335) {
+              const fh = SM.frameHit(dx, py, pzv, dieH, baseH); if (fh) { coll = 'a flange hits ' + fh; break; }
+            } else if (adx < 420.29 && (py < 0 ? -py : py) < F.plateHalf - 0.35 && pzv + dieH < -baseH + 0.35 && pzv + dieH > -baseH - F.plateDepth) {
+              coll = 'a flange hits the machine bed plate under the T-slot base'; break;
+            }
+            if (pzv < -dieH + 0.35 && pzv > -dieH - baseH && (py < 0 ? -py : py) < tableHalf && adx < bedHalf) {
+              const inSlot = (py < 0 ? -py : py) < slotHalf && pzv > -dieH - slotDepth;
+              let under = false; if (inSlot) for (let q = 0; q < dIv.length; q++) if (px >= dIv[q][0] && px <= dIv[q][1]) { under = true; break; }
+              if (!under) { coll = 'a formed flange hangs into the T-slot base that holds the dies'; break; }
+            }
+            if (py >= dY0 && py <= dY1 && pzv >= dZ0 && pzv <= dZ1) {
+              let inD = false; for (let q = 0; q < dIv.length; q++) if (px >= dIv[q][0] && px <= dIv[q][1]) { inD = true; break; }
+              if (inD && insideFast(dieCP, py, pzv, 0.1225)) { coll = 'a formed flange hits the die'; break; }
+            }
           }
-          { const hh = SM.holderHit(p[0] - tcm, p[1], p[2] - tip - pu.height + 119.9, !!mach.handlesDown, !!mach.handlesOff); if (hh) { coll = 'a flange hits ' + hh; break; } }
-          let inT = false, inD = false; for (let q = 0; q < lay.intervals.length; q++) if (p[0] >= lay.intervals[q][0] && p[0] <= lay.intervals[q][1]) { inT = true; break; }
-          for (let q = 0; q < dIv.length; q++) if (p[0] >= dIv[q][0] && p[0] <= dIv[q][1]) { inD = true; break; }
-          if (inD && inside(dieP, p[1], p[2], 0.35)) { coll = 'a formed flange hits the die'; break; }
-          if (!inT) continue;
-          if (inside(pun, p[1], p[2], 0.35)) { coll = 'a formed flange hits the ' + pu.name; break; }
+          if (adx <= hLen && pzv >= hZ0 && pzv <= hZ1 && py >= -66 && py <= 20) {
+            const hh = SM.holderHit(dx, py, pzv - tip - puH + 119.9, handlesDown, handlesOff); if (hh) { coll = 'a flange hits ' + hh; hadToolOnlyHit = true; break; }
+          }
+          if (py >= pY0 && py <= pY1 && pzv >= pz0 && pzv <= pz1) {
+            let inT = false; for (let q = 0; q < lay.intervals.length; q++) if (px >= lay.intervals[q][0] && px <= lay.intervals[q][1]) { inT = true; break; }
+            if (inT && insideFast(punCP, py, pzv - tip, 0.1225)) { coll = 'a formed flange hits the ' + puName; hadToolOnlyHit = true; break; }
+          }
         }
       }
+      if (!dieClean && !coll && !hadToolOnlyHit) dieCleanSet.add(dIvKey);
       if (coll) op.reasons.push(coll);
-      // the part swinging down behind the die (into the back gauge / lower beam area) is a bad setup even when nothing is hit yet
-      if (!coll) { const pzE = SM.brakePose(m, g, formed, samples[samples.length - 1], cm.flip, die, vl); if (pzE.pts.some(p => p[1] > die.width / 2 + 5 && p[2] < -15)) op.soft.push('the part hangs down behind the die toward the back gauge'); }
+      if (!coll) { const pzE = getSamplePose(samples[samples.length - 1], cm.flip); if (pzE.pts.some(p => p[1] > die.width / 2 + 5 && p[2] < -15)) op.soft.push('the part hangs down behind the die toward the back gauge'); }
       op.depth = deepest; op.tips = tips; res.push(op);
     }));
     return res;
@@ -901,68 +1289,367 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
    * against this option's die blocks, punch blocks, the ram/holder and the T-slot base.  (The planner's quick test uses a thinned sample.)
    * Returns a sentence naming what is hit, or null. */
   const denseCheck = op => { SM._dc = (SM._dc || 0) + 1; const _t0 = Date.now(); try { return denseCheck0(op); } finally { SM._dt = (SM._dt || 0) + Date.now() - _t0; } };
+  let _cLo = 0, _cHi = 1;
+  const clipSegAABB = (xa, ya, za, dx, dy, dz, x0, x1, y0, y1, z0, z1) => {
+    let lo = 0, hi = 1;
+    if (dx === 0) { if (xa < x0 || xa > x1) return false; }
+    else {
+      const inv = 1 / dx;
+      let t0 = (x0 - xa) * inv, t1 = (x1 - xa) * inv;
+      if (t0 > t1) { const s = t0; t0 = t1; t1 = s; }
+      if (t0 > lo) lo = t0;
+      if (t1 < hi) hi = t1;
+      if (lo > hi) return false;
+    }
+    if (dy === 0) { if (ya < y0 || ya > y1) return false; }
+    else {
+      const inv = 1 / dy;
+      let t0 = (y0 - ya) * inv, t1 = (y1 - ya) * inv;
+      if (t0 > t1) { const s = t0; t0 = t1; t1 = s; }
+      if (t0 > lo) lo = t0;
+      if (t1 < hi) hi = t1;
+      if (lo > hi) return false;
+    }
+    if (dz === 0) { if (za < z0 || za > z1) return false; }
+    else {
+      const inv = 1 / dz;
+      let t0 = (z0 - za) * inv, t1 = (z1 - za) * inv;
+      if (t0 > t1) { const s = t0; t0 = t1; t1 = s; }
+      if (t0 > lo) lo = t0;
+      if (t1 < hi) hi = t1;
+      if (lo > hi) return false;
+    }
+    _cLo = lo; _cHi = hi;
+    return true;
+  };
+  const trKey = cfg.punches.map(p => p.id + ':' + (p.maxHalfWidth || '') + ':' + (p.height || '') + ':' + (p.throat || '')).join(',');
+  if (!cfg._punYRange || cfg._punYRange.k !== trKey) {
+    let mn = 1e18, mx = -1e18;
+    for (let i = 0; i < cfg.punches.length; i++) {
+      const pcp = getPunchCompiled(cfg.punches[i]);
+      mn = Math.min(mn, pcp.minY, -pcp.maxY);
+      mx = Math.max(mx, pcp.maxY, -pcp.minY);
+    }
+    cfg._punYRange = { k: trKey, min: mn, max: mx };
+  }
+  const toolFilterMinY = Math.min(-66, cfg._punYRange.min - 1), toolFilterMaxY = Math.max(20, cfg._punYRange.max + 1);
+  const denseFilterPose = fp => {
+    if (fp._dFilt) return fp._dFilt;
+    const X = fp.X, Y = fp.Y, Z = fp.Z;
+    const dAllY0 = Math.min(toolFilterMinY, dieCP.minY - 1, -(mach.tableHalf || 30) - 8.4, -SM.FRAME.plateHalf);
+    const dAllY1 = Math.max(toolFilterMaxY, dieCP.maxY + 1, mach.tableHalf || 30, _FRAME_CP.maxY);
+    const dAllZ0 = Math.min(-die.height - (mach.baseH || 30.23) - SM.FRAME.plateDepth, -335 - die.height, dieCP.minZ - 1);
+    const vAll = [], vPun = [], eAll = [], ePun = [];
+    for (let ui = 0; ui < nU; ui++) {
+      const v = uV[ui], y = Y[v], z = Z[v];
+      if (z < dAllZ0 || y < dAllY0 || y > dAllY1) continue;
+      vAll.push(v);
+      if (y >= toolFilterMinY && y <= toolFilterMaxY) vPun.push(v);
+    }
+    for (let kk = 0; kk < uLE.length; kk++) {
+      const k = uLE[kk], a = uE[k], c = uE[k + 1];
+      const za = Z[a], zc = Z[c];
+      if (za < dAllZ0 && zc < dAllZ0) continue;
+      const ya = Y[a], yc = Y[c];
+      const y0 = ya < yc ? ya : yc, y1 = ya > yc ? ya : yc;
+      if (y1 < dAllY0 || y0 > dAllY1) continue;
+      eAll.push(k);
+      if (y1 >= toolFilterMinY && y0 <= toolFilterMaxY) ePun.push(k);
+    }
+    return (fp._dFilt = { vAll: Int32Array.from(vAll), eAll: Int32Array.from(eAll), vPun: Int32Array.from(vPun), ePun: Int32Array.from(ePun) });
+  };
   const denseCheck0 = op => {
-    const E = SM.edgeList(m), LE = SM.longEdges(m), nV = m.nV, lay = op.layout, iv = lay.intervals, div = lay.dieIntervals || lay.intervals, bh = mach.bedHalf || 420.29, th = (mach.tableHalf || 30) - 0.35, sh = mach.slotHalf || 6.92, sd = mach.slotDepth || 13.34, pu = op.punch;
+    const E = uE, lay = op.layout, iv = lay.intervals, div = lay.dieIntervals || lay.intervals, bh = mach.bedHalf || 420.29, th = (mach.tableHalf || 30) - 0.35, sh = mach.slotHalf || 6.92, sd = mach.slotDepth || 13.34, pu = op.punch;
     const tcm = (Math.min(...div.map(q => q[0])) + Math.max(...div.map(q => q[1]))) / 2;
-    const inTool = x => { for (let q = 0; q < iv.length; q++) if (x >= iv[q][0] && x <= iv[q][1]) return true; return false; };
-    const inDie = x => { for (let q = 0; q < div.length; q++) if (x >= div[q][0] && x <= div[q][1]) return true; return false; };
+    let minIvX = 1e18, maxIvX = -1e18; for (let q = 0; q < iv.length; q++) { if (iv[q][0] < minIvX) minIvX = iv[q][0]; if (iv[q][1] > maxIvX) maxIvX = iv[q][1]; }
+    let minDivX = 1e18, maxDivX = -1e18; for (let q = 0; q < div.length; q++) { if (div[q][0] < minDivX) minDivX = div[q][0]; if (div[q][1] > maxDivX) maxDivX = div[q][1]; }
+    const inTool = x => { if (x < minIvX || x > maxIvX) return false; for (let q = 0; q < iv.length; q++) if (x >= iv[q][0] && x <= iv[q][1]) return true; return false; };
+    const inDie = x => { if (x < minDivX || x > maxDivX) return false; for (let q = 0; q < div.length; q++) if (x >= div[q][0] && x <= div[q][1]) return true; return false; };
     const blockOf = x => { for (let q = 0; q < iv.length; q++) if (x >= iv[q][0] && x <= iv[q][1]) return q + 1; return 0; };
-    const bb = poly => { let a = 1e9, b = 1e9, c = -1e9, d = -1e9; poly.forEach(q => { a = Math.min(a, q[0]); b = Math.min(b, q[1]); c = Math.max(c, q[0]); d = Math.max(d, q[1]); }); return [[a, b], [c, d]]; };
-    const [dMin, dMax] = bb(dieP), [pMin, pMax] = bb(SM.punchProfile(pu, 0));
-    // every 5% of the stroke (the quick test only looks at 0, 25, 50, 75 and 100%): a flange corner can pass a clamp plate or a bolt
-    // head between two of those and be clear again at the next one
-    let dense = samples.slice(); for (let k = 1; k < 20; k++) if (k % 5) dense.push(k / 20);   // the quick test's points first: most hits show there, and a hit ends the check
-    // where this bend last hit something (other tool layouts usually hit there too): look there first
-    const hk = g.id + '|' + [...formed].sort((a, b) => a - b).join(',') + '|' + (op.flip ? 1 : 0); m._dhit = m._dhit || new Map();
-    const h0 = m._dhit.get(hk); if (h0 != null) dense = [h0].concat(dense.filter(x => x !== h0));
-    for (let si = 0; si < dense.length; si++) {
-      // the posed part depends only on the bend, what is formed, the flip, the die and the stroke point: shared by every tool layout tried
-      const sg = dense[si], pk = [g.id, [...formed].sort((a, b) => a - b).join(','), op.flip ? 1 : 0, die.id, sg].join('|');
-      m._dpose = m._dpose || new Map(); let pc = m._dpose.get(pk);
-      if (!pc) {
-        const pz = SM.brakePose(m, g, formed, sg, op.flip, die, []), P = pz.pose.pos;
-        const X = new Float32Array(nV), Y = new Float32Array(nV), Z = new Float32Array(nV), M = pz.inv, sg2 = pz.sgn, zo = pz.zOrigin;
-        for (let v = 0; v < nV; v++) {
-          const px = P[3 * v], py = P[3 * v + 1], pzv = P[3 * v + 2];
-          X[v] = sg2 * (M[8] * px + M[9] * py + M[10] * pzv + M[11]); Y[v] = sg2 * (M[0] * px + M[1] * py + M[2] * pzv + M[3]); Z[v] = M[4] * px + M[5] * py + M[6] * pzv + M[7] + zo;
-        }
-        pc = { X, Y, Z, tip: pz.innerApexZ };
-        if (m._dpose.size > Math.max(12, Math.floor(8e7 / (12 * nV)))) m._dpose.delete(m._dpose.keys().next().value);   // keep it under about 80 MB
-        m._dpose.set(pk, pc);
-      }
-      const X = pc.X, Y = pc.Y, Z = pc.Z, tip = pc.tip, pun = SM.punchProfile(pu, tip);
-      const th0 = mach.tableHalf || 30, bt0 = mach.baseH || 30.23, zb = -die.height - bt0 + 21.97, BX = [-381, -228.6, -76.2, 76.2, 228.6, 381];
+    const punCP = getPunchCompiled(pu);
+    const dMin0 = dieCP.minY, dMax0 = dieCP.maxY, dMin1 = dieCP.minZ, dMax1 = dieCP.maxZ;
+    const pMin0 = punCP.minY, pMax0 = punCP.maxY, pMin1 = punCP.minZ, pMax1 = punCP.maxZ;
+    const th0 = mach.tableHalf || 30, bt0 = mach.baseH || 30.23, zb = -die.height - bt0 + 21.97, BX = [-381, -228.6, -76.2, 76.2, 228.6, 381];
+    const handlesDown = !!mach.handlesDown, handlesOff = !!mach.handlesOff, puH = pu.height, dieH = die.height, F = SM.FRAME;
+    const hX0 = tcm - SM.HOLDER.len, hX1 = tcm + SM.HOLDER.len;
+    const rfX0 = tcm + F.xIn + 0.35, rfX1 = tcm + F.xOut - 0.35;
+    const lfX0 = tcm - F.xOut + 0.35, lfX1 = tcm - F.xIn - 0.35;
+    const fMaxY = _FRAME_CP.maxY;
+    const minAllX = Math.min(tcm - bh, minIvX, minDivX, hX0, lfX0);
+    const maxAllX = Math.max(tcm + bh, maxIvX, maxDivX, hX1, rfX1);
+    const minFrameZ = -335 - dieH, maxFrameZ = 268.2 - dieH;
+    const minBedZ = -dieH - bt0 - F.plateDepth;
+    const botY0 = Math.min(-th0 - 8.4, -F.plateHalf), botY1 = Math.max(th0, F.plateHalf);
+    const botZ0 = Math.min(minBedZ, zb - 6.6, -dieH - bt0), botZ1 = Math.max(-dieH + 0.35, zb + 6.6, -dieH - bt0 + 0.35);
+    const dIvKey = div.map(q => q[0].toFixed(3) + ':' + q[1].toFixed(3)).join(',');
+    const dCleanKey = baseKey + '|' + op.flip + '|' + dIvKey;
+    const canCacheDieClean = (zb + 6.6 <= 8) && (-dieH + 0.35 <= 8) && (dMax1 + 1 <= 8);
+
+    for (let si = 0; si < samples.length; si++) {
+      const sg = samples[si], fp = getFullPose(sg, op.flip);
+      const X = fp.X, Y = fp.Y, Z = fp.Z, tip = op.tips[si] != null ? op.tips[si] : fp.tip;
+      const dSampleKey = dCleanKey + '|' + si;
+      const dieClean = canCacheDieClean && pc.denseDieClean.has(dSampleKey);
+      const df = denseFilterPose(fp);
+      const vList = dieClean ? df.vPun : df.vAll, eList = dieClean ? df.ePun : df.eAll;
+      const hMinZ = 75 + tip + puH - 119.9, hMaxZ = 215 + tip + puH - 119.9;
+      const pZ0 = pMin1 + tip - 1, pZ1 = pMax1 + tip + 1;
+      const pY0 = pMin0 - 1, pY1 = pMax0 + 1;
+      const dZ0 = dMin1 - 1, dZ1 = dMax1 + 1, dY0 = dMin0 - 1, dY1 = dMax0 + 1;
+      const sMinX = dieClean ? Math.min(hX0, minIvX) : minAllX;
+      const sMaxX = dieClean ? Math.max(hX1, maxIvX) : maxAllX;
+      const sMinY = dieClean ? Math.min(-66, pY0) : Math.min(-66, pY0, dY0, botY0);
+      const sMaxY = dieClean ? Math.max(20, pY1) : Math.max(20, pY1, dY1, botY1, fMaxY);
+      const sMaxZ = dieClean ? Math.max(hMaxZ, pZ1) : Math.max(maxFrameZ, dZ1, hMaxZ, pZ1);
+      const sMinZ = dieClean ? Math.min(hMinZ, pZ0) : Math.min(minFrameZ, minBedZ, zb - 6.6, -dieH - bt0, dZ0, hMinZ, pZ0);
+
       const test = (x, y, z) => {
-        { const fh = SM.frameHit(x - tcm, y, z, die.height, bt0); if (fh) return fh; }
-        if (z > 8 && z < tip + pu.height + 0.1 && Math.abs(y) > 60) return null;   // clearly beside the tools, above the die
-        if (Math.abs(z - zb) < 6.6 && y < -(th0 - 0.5) && y > -(th0 + 8.4)) { const dx = x - tcm; for (let q = 0; q < 6; q++) if (Math.abs(dx - BX[q]) < 6.6) return 'a die clamp bolt on the T-slot base'; }
-        if (z < -die.height + 0.35 && z > -die.height - bt0 && Math.abs(y) < th && Math.abs(x - tcm) < bh) {
-          const inSlot = Math.abs(y) < sh && z > -die.height - sd;
-          if (!(inSlot && inDie(x))) return 'the T-slot base that holds the dies';
+        if (z > sMaxZ || z < sMinZ || x < sMinX || x > sMaxX || y < sMinY || y > sMaxY) return null;
+        const dx = x - tcm, adx = dx < 0 ? -dx : dx;
+        if (!dieClean) {
+          if (adx > F.xIn + 0.35 && adx < F.xOut - 0.35 && y > F.plateHalf && z + dieH < 268.2 && z + dieH > -335) {
+            const fh = SM.frameHit(dx, y, z, dieH, bt0); if (fh) return fh;
+          } else if (adx < 420.29 && (y < 0 ? -y : y) < F.plateHalf - 0.35 && z + dieH < -bt0 + 0.35 && z + dieH > -bt0 - F.plateDepth) {
+            return 'the machine bed plate under the T-slot base';
+          }
         }
-        if (inDie(x) && !(y < dMin[0] - 1 || y > dMax[0] + 1 || z < dMin[1] - 1 || z > dMax[1] + 1) && inside(dieP, y, z, 0.35)) return 'the die' + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : '');
-        { const zt = z - tip - pu.height + 119.9, hh = SM.holderHit(x - tcm, y, zt, !!mach.handlesDown, !!mach.handlesOff); if (hh) return hh;
-          if (!mach.handlesDown && !mach.handlesOff && !op.handleDownWarn && SM.holderHit(x - tcm, y, zt, true)) op.handleDownWarn = true; }
-        if (inTool(x)) {
-          if (z > dMax[1] && z > pMax[1] + tip + 1) return null;
-          if (!(y < pMin[0] - 1 || y > pMax[0] + 1 || z < pMin[1] + tip - 1 || z > pMax[1] + tip + 1) && inside(pun, y, z, 0.35)) return 'the ' + pu.name + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : '');
+        if (z > 8 && z < tip + puH + 0.1 && (y < 0 ? -y : y) > 60) return null;   // clearly beside the tools, above the die
+        if (!dieClean) {
+          if (z > zb - 6.6 && z < zb + 6.6 && y < -(th0 - 0.5) && y > -(th0 + 8.4)) { for (let q = 0; q < 6; q++) if (Math.abs(dx - BX[q]) < 6.6) return 'a die clamp bolt on the T-slot base'; }
+          if (z < -dieH + 0.35 && z > -dieH - bt0 && (y < 0 ? -y : y) < th && adx < bh) {
+            const inSlot = (y < 0 ? -y : y) < sh && z > -dieH - sd;
+            if (!(inSlot && inDie(x))) return 'the T-slot base that holds the dies';
+          }
+          if (y >= dY0 && y <= dY1 && z >= dZ0 && z <= dZ1 && inDie(x) && insideFast(dieCP, y, z, 0.1225)) return 'the die' + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : '');
+        }
+        if (adx <= SM.HOLDER.len && z >= hMinZ && z <= hMaxZ && y >= -66 && y <= 20) {
+          const zt = z - tip - puH + 119.9, hh = SM.holderHit(dx, y, zt, handlesDown, handlesOff); if (hh) return hh;
+          if (!handlesDown && !handlesOff && !op.handleDownWarn && y <= 5.2 && _HX_MAP[(dx + 422) | 0] && SM.holderHit(dx, y, zt, true)) op.handleDownWarn = true;
+        }
+        if (y >= pY0 && y <= pY1 && z >= pZ0 && z <= pZ1 && inTool(x)) {
+          if (z > dMax1 && z > pZ1) return null;
+          if (insideFast(punCP, y, z - tip, 0.1225)) return 'the ' + pu.name + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : '');
         }
         return null;
       };
-      if (si === 0) {   // flat sheet lying right under the punch line but beyond the bend (e.g. a panel edge beside a tab): the punch would land on it
+      if (si === 0) {
         const cls = op.clusters && op.clusters.length ? op.clusters : [[op.xlo, op.xhi]], inBend = x => cls.some(q => x > q[0] - 0.5 && x < q[1] + 0.5);
-        // only material that really crosses the bend line counts; the rounded corners of a bend relief end on the bend-zone edge (about 1 mm off the line) and are not landed on
-        const under = (x, y, z) => inTool(x) && !inBend(x) && Math.abs(y) < 0.6 && z > -1 && z < m.t + 1;
-        for (let v = 0; v < nV; v++) if (under(X[v], Y[v], Z[v])) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x: X[v], y: Y[v], z: Z[v], beside: true };
-        for (let kk = 0; kk < LE.length; kk++) { const k = LE[kk], a = E[k], c = E[k + 1], dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], len = Math.hypot(dx, dy, dz), n = Math.ceil(len / 1);
-          for (let j = 1; j < n; j++) { const f = j / n, x = X[a] + dx * f, y = Y[a] + dy * f, z = Z[a] + dz * f; if (under(x, y, z)) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x, y, z, beside: true }; } }
+        const under = (x, y, z) => Math.abs(y) < 0.6 && z > -1 && z < m.t + 1 && inTool(x) && !inBend(x);
+        const uKey = geomKey + '|' + op.flip, uzHi = m.t + 1;
+        let ud = pc.underData.get(uKey);
+        if (!ud) {
+          const uv = [], ue = [];
+          for (let ui = 0; ui < nU; ui++) { const v = uV[ui]; if (Math.abs(Y[v]) < 0.6 && Z[v] > -1 && Z[v] < uzHi) uv.push(v); }
+          for (let kk = 0; kk < uLE.length; kk++) {
+            const k = uLE[kk], a = E[k], c = E[k + 1];
+            const ya = Y[a], yc2 = Y[c], za = Z[a], zc2 = Z[c];
+            if ((za <= -1 && zc2 <= -1) || (za >= uzHi && zc2 >= uzHi) || (ya <= -0.6 && yc2 <= -0.6) || (ya >= 0.6 && yc2 >= 0.6)) continue;
+            const xa = X[a], dx = X[c] - xa, dy = yc2 - ya, dz = zc2 - za;
+            if (clipSegAABB(xa, ya, za, dx, dy, dz, -1e9, 1e9, -0.6 - 1e-5, 0.6 + 1e-5, -1 - 1e-5, uzHi + 1e-5)) ue.push(k);
+          }
+          ud = { uv: Int32Array.from(uv), ue: Int32Array.from(ue) };
+          pc.underData.set(uKey, ud);
+        }
+        const udv = ud.uv, ude = ud.ue;
+        for (let ui = 0; ui < udv.length; ui++) { const v = udv[ui]; if (inTool(X[v]) && !inBend(X[v])) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x: X[v], y: Y[v], z: Z[v], beside: true }; }
+        for (let kk = 0; kk < ude.length; kk++) {
+          const k = ude[kk], a = E[k], c = E[k + 1];
+          const xa = X[a], xc2 = X[c];
+          if (Math.max(xa, xc2) < minIvX || Math.min(xa, xc2) > maxIvX) continue;
+          const ya = Y[a], yc2 = Y[c], za = Z[a], zc2 = Z[c];
+          const dx = xc2 - xa, dy = yc2 - ya, dz = zc2 - za;
+          if (!clipSegAABB(xa, ya, za, dx, dy, dz, minIvX - 1e-5, maxIvX + 1e-5, -0.6 - 1e-5, 0.6 + 1e-5, -1 - 1e-5, uzHi + 1e-5)) continue;
+          const len = Math.hypot(dx, dy, dz), n = Math.ceil(len);
+          const jLo = Math.max(1, Math.floor(_cLo * n) - 1), jHi = Math.min(n - 1, Math.ceil(_cHi * n) + 1);
+          for (let j = jLo; j <= jHi; j++) { const f = j / n, x = xa + dx * f, y = ya + dy * f, z = za + dz * f; if (under(x, y, z)) return { what: 'the punch: it would land on the part beside this bend (material on the bend line that is not being bent)', at: 0, x, y, z, beside: true }; }
+        }
       }
-      for (let v = 0; v < nV; v++) { const r = test(X[v], Y[v], Z[v]); if (r) { m._dhit.set(hk, sg); return { what: r, at: sg, x: X[v], y: Y[v], z: Z[v] }; } }
-      for (let kk = 0; kk < LE.length; kk++) {
-        const k = LE[kk], a = E[k], c = E[k + 1], dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], len = Math.hypot(dx, dy, dz); if (len < 3) continue;
-        const n = Math.ceil(len / 2);
-        for (let j = 1; j < n; j++) { const f = j / n, r = test(X[a] + dx * f, Y[a] + dy * f, Z[a] + dz * f); if (r) { m._dhit.set(hk, sg); } if (r) return { what: r, at: sg, x: X[a] + dx * f, y: Y[a] + dy * f, z: Z[a] + dz * f }; }
+      const scanPunchEdge = (xa, ya, za, dx, dy, dz, len, n, pJ0, pJ1, pgr, ppY0, ppY1, ppZ0, ppZ1) => {
+        if (Math.abs(dy) < 1e-9 && Math.abs(dz) < 1e-9) {
+          if (!(za > 8 && za < tip + puH + 0.1 && (ya < 0 ? -ya : ya) > 60) && insideFast(punCP, ya, za - tip, 0.1225)) {
+            for (let j = pJ0; j <= pJ1; j++) {
+              const f = j / n, x = xa + dx * f;
+              if (inTool(x)) return { j, x, y: ya, z: za };
+            }
+          }
+          return null;
+        }
+        const pgInvH = pgr.invH, pgNy = pgr.ny, pgNz = pgr.nz, pgMinY = pgr.minY, pgMinZ = pgr.minZ, pgData = pgr.data;
+        const stepYZ = (Math.hypot(dy, dz) / n) * (1 + 1e-7);
+        const tipZCutoff = tip + puH + 0.1;
+        for (let j = pJ0; j <= pJ1; ) {
+          const f = j / n, y = ya + dy * f, z = za + dz * f;
+          if (z > 8 && z < tipZCutoff && (y < 0 ? -y : y) > 60) { j++; continue; }
+          const ztp = z - tip;
+          if (y >= ppY0 && y <= ppY1 && ztp >= pMin1 && ztp <= pMax1) {
+            const iy = ((y - pgMinY) * pgInvH) | 0, iz = ((ztp - pgMinZ) * pgInvH) | 0;
+            if (iy >= 0 && iy < pgNy && iz >= 0 && iz < pgNz) {
+              const gv = pgData[iy * pgNz + iz];
+              if (gv <= 253) {
+                const skip = stepYZ > 1e-9 ? (((gv * 0.5 - 1e-4) / stepYZ) | 0) : pJ1;
+                j += skip > 1 ? skip : 1;
+                continue;
+              }
+              const x = xa + dx * f;
+              if (inTool(x) && (gv === 255 || insideFast(punCP, y, ztp, 0.1225))) return { j, x, y, z };
+            } else {
+              const x = xa + dx * f;
+              if (inTool(x) && insideFast(punCP, y, ztp, 0.1225)) return { j, x, y, z };
+            }
+          }
+          j++;
+        }
+        return null;
+      };
+      const scanHolderEdge = (xa, ya, za, dx, dy, dz, n, hJ0, hEnd) => {
+        const tipZCutoff = tip + puH + 0.1, hLenM = SM.HOLDER.len, hOffZ = -tip - puH + 119.9;
+        for (let j = hJ0; j <= hEnd; j++) {
+          const f = j / n, y = ya + dy * f;
+          if (y < -66 || y > 20) continue;
+          const z = za + dz * f;
+          if (z < hMinZ || z > hMaxZ) continue;
+          if (z > 8 && z < tipZCutoff && (y < 0 ? -y : y) > 60) continue;
+          const x = xa + dx * f, dxh = x - tcm;
+          if (dxh < -hLenM || dxh > hLenM) continue;
+          const zt = z + hOffZ, hh = SM.holderHit(dxh, y, zt, handlesDown, handlesOff);
+          if (hh) return { j, what: hh, x, y, z };
+          if (!handlesDown && !handlesOff && !op.handleDownWarn && y <= 5.2 && _HX_MAP[(dxh + 422) | 0] && SM.holderHit(dxh, y, zt, true)) op.handleDownWarn = true;
+        }
+        return null;
+      };
+      const pgr = punCP._g12 || (punCP._g12 = buildPolyGrid(punCP, 0.1225));
+      const ppY0 = pMin0, ppY1 = pMax0, ppZ0 = pMin1 + tip, ppZ1 = pMax1 + tip;
+      const punFullName = 'the ' + pu.name;
+      const dgr = !dieClean ? (dieCP._g12 || (dieCP._g12 = buildPolyGrid(dieCP, 0.1225))) : null;
+      const testStatic = !dieClean ? (x, y, z) => {
+        const dx = x - tcm, adx = dx < 0 ? -dx : dx;
+        if (adx > F.xIn + 0.35 && adx < F.xOut - 0.35 && y > F.plateHalf && z + dieH < 268.2 && z + dieH > -335) {
+          const fh = SM.frameHit(dx, y, z, dieH, bt0); if (fh) return fh;
+        } else if (adx < 420.29 && (y < 0 ? -y : y) < F.plateHalf - 0.35 && z + dieH < -bt0 + 0.35 && z + dieH > -bt0 - F.plateDepth) {
+          return 'the machine bed plate under the T-slot base';
+        }
+        if (z > 8 && z < tip + puH + 0.1 && (y < 0 ? -y : y) > 60) return null;
+        if (z > zb - 6.6 && z < zb + 6.6 && y < -(th0 - 0.5) && y > -(th0 + 8.4)) { for (let q = 0; q < 6; q++) if (Math.abs(dx - BX[q]) < 6.6) return 'a die clamp bolt on the T-slot base'; }
+        if (z < -dieH + 0.35 && z > -dieH - bt0 && (y < 0 ? -y : y) < th && adx < bh) {
+          const inSlot = (y < 0 ? -y : y) < sh && z > -dieH - sd;
+          if (!(inSlot && inDie(x))) return 'the T-slot base that holds the dies';
+        }
+        if (y >= dY0 && y <= dY1 && z >= dZ0 && z <= dZ1 && inDie(x) && insideFast(dieCP, y, z, 0.1225)) return 'the die' + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : '');
+        return null;
+      } : null;
+      for (let ui = 0; ui < vList.length; ui++) { const v = vList[ui], r = test(X[v], Y[v], Z[v]); if (r) return { what: r, at: sg, x: X[v], y: Y[v], z: Z[v] }; }
+      for (let kk = 0; kk < eList.length; kk++) {
+        const k = eList[kk], a = E[k], c = E[k + 1];
+        const xa = X[a], xc2 = X[c], ya = Y[a], yc2 = Y[c], za = Z[a], zc2 = Z[c];
+        if ((za > sMaxZ && zc2 > sMaxZ) || (za < sMinZ && zc2 < sMinZ) || (xa < sMinX && xc2 < sMinX) || (xa > sMaxX && xc2 > sMaxX)) continue;
+        const ey0 = ya < yc2 ? ya : yc2, ey1 = ya > yc2 ? ya : yc2;
+        if (ey1 < sMinY || ey0 > sMaxY) continue;
+        const ez0 = za < zc2 ? za : zc2, ez1 = za > zc2 ? za : zc2;
+        const ex0 = xa < xc2 ? xa : xc2, ex1 = xa > xc2 ? xa : xc2;
+        const hitPBox = ey1 >= ppY0 && ey0 <= ppY1 && ez1 >= ppZ0 && ez0 <= ppZ1 && ex1 >= minIvX && ex0 <= maxIvX;
+        const hitHBox = ey1 >= -66 && ey0 <= 20 && ez1 >= hMinZ && ez0 <= hMaxZ && ex1 >= hX0 && ex0 <= hX1;
+        let hitDBox = false, hitBotBox = false, hitRFrame = false, hitLFrame = false;
+        if (!dieClean) {
+          hitDBox = ey1 >= dY0 && ey0 <= dY1 && ez1 >= dZ0 && ez0 <= dZ1 && ex1 >= minDivX && ex0 <= maxDivX;
+          hitBotBox = ey1 >= botY0 && ey0 <= botY1 && ez1 >= botZ0 && ez0 <= botZ1 && ex1 >= tcm - bh && ex0 <= tcm + bh;
+          if (ey1 >= F.plateHalf && ey0 <= fMaxY && ez1 >= minFrameZ && ez0 <= maxFrameZ) {
+            hitRFrame = ex1 >= rfX0 && ex0 <= rfX1;
+            hitLFrame = ex1 >= lfX0 && ex0 <= lfX1;
+          }
+          if (!hitPBox && !hitHBox && !hitDBox && !hitBotBox && !hitRFrame && !hitLFrame) continue;
+        } else if (!hitPBox && !hitHBox) {
+          continue;
+        }
+        const dx = xc2 - xa, dy = yc2 - ya, dz = zc2 - za;
+        let len = -1, n = 0;
+        let bMin = 2, bMax = -1, bHit = null;
+        if (!dieClean && (hitDBox || hitBotBox || hitRFrame || hitLFrame)) {
+          if (hitDBox && clipSegAABB(xa, ya, za, dx, dy, dz, minDivX - 1e-5, maxDivX + 1e-5, dY0 - 1e-5, dY1 + 1e-5, dZ0 - 1e-5, dZ1 + 1e-5)) {
+            if (_cLo < bMin) bMin = _cLo; if (_cHi > bMax) bMax = _cHi;
+          }
+          if (hitBotBox && clipSegAABB(xa, ya, za, dx, dy, dz, tcm - bh - 1e-5, tcm + bh + 1e-5, botY0 - 1e-5, botY1 + 1e-5, botZ0 - 1e-5, botZ1 + 1e-5)) {
+            if (_cLo < bMin) bMin = _cLo; if (_cHi > bMax) bMax = _cHi;
+          }
+          if (hitRFrame && clipSegAABB(xa, ya, za, dx, dy, dz, rfX0 - 1e-5, rfX1 + 1e-5, F.plateHalf - 1e-5, fMaxY + 1e-5, minFrameZ - 1e-5, maxFrameZ + 1e-5)) {
+            if (_cLo < bMin) bMin = _cLo; if (_cHi > bMax) bMax = _cHi;
+          }
+          if (hitLFrame && clipSegAABB(xa, ya, za, dx, dy, dz, lfX0 - 1e-5, lfX1 + 1e-5, F.plateHalf - 1e-5, fMaxY + 1e-5, minFrameZ - 1e-5, maxFrameZ + 1e-5)) {
+            if (_cLo < bMin) bMin = _cLo; if (_cHi > bMax) bMax = _cHi;
+          }
+          if (bMax >= 0) {
+            len = Math.hypot(dx, dy, dz); if (len < 3) continue;
+            n = Math.ceil(len / 2);
+            const bJ0 = Math.max(1, Math.floor(bMin * n) - 1), bJ1 = Math.min(n - 1, Math.ceil(bMax * n) + 1);
+            if (bJ0 <= bJ1) {
+              if (!hitBotBox && !hitRFrame && !hitLFrame) {
+                // Die-only static check: sphere-trace against dieCP._g12!
+                const dInvH = dgr.invH, dNy = dgr.ny, dNz = dgr.nz, dMinY = dgr.minY, dMinZ = dgr.minZ, dData = dgr.data;
+                const dStepYZ = (Math.hypot(dy, dz) / n) * (1 + 1e-7), tipZCutoff = tip + puH + 0.1;
+                for (let j = bJ0; j <= bJ1; ) {
+                  const f = j / n, y = ya + dy * f, z = za + dz * f;
+                  if (z > 8 && z < tipZCutoff && (y < 0 ? -y : y) > 60) { j++; continue; }
+                  if (y >= dMin0 && y <= dMax0 && z >= dMin1 && z <= dMax1) {
+                    const iy = ((y - dMinY) * dInvH) | 0, iz = ((z - dMinZ) * dInvH) | 0;
+                    if (iy >= 0 && iy < dNy && iz >= 0 && iz < dNz) {
+                      const gv = dData[iy * dNz + iz];
+                      if (gv <= 253) {
+                        const skip = dStepYZ > 1e-9 ? (((gv * 0.5 - 1e-4) / dStepYZ) | 0) : bJ1;
+                        j += skip > 1 ? skip : 1;
+                        continue;
+                      }
+                      const x = xa + dx * f;
+                      if (inDie(x) && (gv === 255 || insideFast(dieCP, y, z, 0.1225))) {
+                        bHit = { j, what: 'the die' + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : ''), x, y, z };
+                        break;
+                      }
+                    } else {
+                      const x = xa + dx * f;
+                      if (inDie(x) && insideFast(dieCP, y, z, 0.1225)) {
+                        bHit = { j, what: 'the die' + (iv.length > 1 ? ' (block ' + blockOf(x) + ')' : ''), x, y, z };
+                        break;
+                      }
+                    }
+                  }
+                  j++;
+                }
+              } else {
+                for (let j = bJ0; j <= bJ1; j++) {
+                  const f = j / n, x = xa + dx * f, y = ya + dy * f, z = za + dz * f;
+                  const r = testStatic(x, y, z);
+                  if (r) { bHit = { j, what: r, x, y, z }; break; }
+                }
+              }
+            }
+          }
+        }
+        let pHit = false, pJ0 = 1, pJ1 = 0;
+        if (hitPBox && clipSegAABB(xa, ya, za, dx, dy, dz, minIvX - 1e-5, maxIvX + 1e-5, ppY0 - 1e-5, ppY1 + 1e-5, ppZ0 - 1e-5, ppZ1 + 1e-5)) {
+          if (len < 0) { len = Math.hypot(dx, dy, dz); if (len < 3) continue; n = Math.ceil(len / 2); }
+          pJ0 = Math.max(1, Math.floor(_cLo * n) - 1);
+          pJ1 = Math.min(n - 1, Math.ceil(_cHi * n) + 1);
+          if (bHit) pJ1 = Math.min(pJ1, bHit.j - 1);
+          pHit = pJ0 <= pJ1;
+        }
+        let hHit = false, hJ0 = 1, hJ1 = 0;
+        if (hitHBox && clipSegAABB(xa, ya, za, dx, dy, dz, hX0 - 1e-5, hX1 + 1e-5, -66 - 1e-5, 20 + 1e-5, hMinZ - 1e-5, hMaxZ + 1e-5)) {
+          if (len < 0) { len = Math.hypot(dx, dy, dz); if (len < 3) continue; n = Math.ceil(len / 2); }
+          hJ0 = Math.max(1, Math.floor(_cLo * n) - 1);
+          hJ1 = Math.min(n - 1, Math.ceil(_cHi * n) + 1);
+          if (bHit) hJ1 = Math.min(hJ1, bHit.j - 1);
+          hHit = hJ0 <= hJ1;
+        }
+        const punFound = pHit ? scanPunchEdge(xa, ya, za, dx, dy, dz, len, n, pJ0, pJ1, pgr, ppY0, ppY1, ppZ0, ppZ1) : null;
+        if (hHit) {
+          const hEnd = punFound ? Math.min(hJ1, punFound.j) : hJ1;
+          if (hJ0 <= hEnd) {
+            const hhRes = scanHolderEdge(xa, ya, za, dx, dy, dz, n, hJ0, hEnd);
+            if (hhRes) return { what: hhRes.what, at: sg, x: hhRes.x, y: hhRes.y, z: hhRes.z };
+          }
+        }
+        if (punFound) return { what: punFullName + (iv.length > 1 ? ' (block ' + blockOf(punFound.x) + ')' : ''), at: sg, x: punFound.x, y: punFound.y, z: punFound.z };
+        if (bHit) return { what: bHit.what, at: sg, x: bHit.x, y: bHit.y, z: bHit.z };
       }
+      if (!dieClean && canCacheDieClean) pc.denseDieClean.add(dSampleKey);
     }
     return null;
   };
@@ -970,37 +1657,173 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   // ('low') and with the finger turned over ('high'); a finger may slide along the contact edge to get clear of a tool block.
   const placeFingers = op => {
     const t = m.t, fwid = mach.fingerWidth || 50.8, half = fwid / 2, fh = mach.fingerHeight, below = mach.fingerBelow != null ? mach.fingerBelow : 9.525, body = mach.fingerBody || 76.2, foot = mach.fingerFoot || 25.4;
-    const pA = SM.brakePose(m, g, formed, 0, op.flip, die, []), PP = pA.pose.pos, nV = m.nV, X = new Float32Array(nV), Y = new Float32Array(nV), Z = new Float32Array(nV);
-    for (let v = 0; v < nV; v++) { const q = pA.toBrake([PP[3 * v], PP[3 * v + 1], PP[3 * v + 2]]); X[v] = q[0] - op.xc; Y[v] = q[1]; Z[v] = q[2]; }
-    const E = SM.edgeList(m), pun = op.tips.map(tp => SM.punchProfile(op.punch, tp)), blocks = (op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), dblocks = (op.dieBlocks || op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]), gm = mach.fingerDieGap != null ? mach.fingerDieGap : 0;   // clear gap the fingers keep from the die (16 mm die: lower edge at X 0.590 + this)
+    const gm = mach.fingerDieGap != null ? mach.fingerDieGap : 0;
+    const fbKey = geomKey + '|' + op.flip + '|' + op.xc.toFixed(4) + '|' + fwid + '|' + fh + '|' + below + '|' + body + '|' + foot;
+    let baseF = pc.fingerBase.get(fbKey);
+    if (!baseF) {
+      const fp0 = getFullPose(0, op.flip), X0 = fp0.X, Y = fp0.Y, Z = fp0.Z, xcOff = op.xc;
+      const rZlo = -0.5, rZhi = fh, tZlo = t - below, tZhi = t + 0.3;
+      const allZlo = Math.min(rZlo, tZlo), allZhi = Math.max(rZhi, tZhi);
+      const beKey = geomKey + '|' + op.flip + '|' + allZlo + '|' + allZhi;
+      let be = pc.bandEdges.get(beKey);
+      if (!be) {
+        be = [];
+        for (let e = 0; e < uE.length; e += 2) {
+          const za = Z[uE[e]], zc = Z[uE[e + 1]];
+          const zmin = za < zc ? za : zc, zmax = za > zc ? za : zc;
+          if (zmin <= allZhi && zmax > allZlo) be.push(e);
+        }
+        pc.bandEdges.set(beKey, be);
+      }
+      let rx = m._pfRx || (m._pfRx = new Float32Array(4096));
+      let ry = m._pfRy || (m._pfRy = new Float32Array(4096));
+      let tx = m._pfTx || (m._pfTx = new Float32Array(4096));
+      let ty = m._pfTy || (m._pfTy = new Float32Array(4096));
+      let rn = 0, tn = 0;
+      const growF32 = (arr, need) => { let c = arr.length; while (c < need) c *= 2; const n = new Float32Array(c); n.set(arr); return n; };
+      for (let bi = 0; bi < be.length; bi++) {
+        const e = be[bi], a = uE[e], c = uE[e + 1];
+        const za = Z[a], zc = Z[c];
+        const ax = Math.fround(X0[a] - xcOff), ay = Y[a], dx = Math.fround(X0[c] - xcOff) - ax, dy = Y[c] - ay, dz = zc - za;
+        const n = Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / 1.5));
+        if (dz === 0) {
+          const inR = za <= rZhi && za > rZlo, inT = za <= tZhi && za > tZlo;
+          if (!inR && !inT) continue;
+          const need = n + 1;
+          if (inR && rn + need > rx.length) { rx = m._pfRx = growF32(rx, rn + need); ry = m._pfRy = growF32(ry, rn + need); }
+          if (inT && tn + need > tx.length) { tx = m._pfTx = growF32(tx, tn + need); ty = m._pfTy = growF32(ty, tn + need); }
+          const invN = 1 / n, sx = dx * invN, sy = dy * invN;
+          if (inR && inT) {
+            for (let i = 0; i <= n; i++) { const px = ax + sx * i, py = ay + sy * i; rx[rn] = px; ry[rn++] = py; tx[tn] = px; ty[tn++] = py; }
+          } else if (inR) {
+            for (let i = 0; i <= n; i++) { rx[rn] = ax + sx * i; ry[rn++] = ay + sy * i; }
+          } else {
+            for (let i = 0; i <= n; i++) { tx[tn] = ax + sx * i; ty[tn++] = ay + sy * i; }
+          }
+          continue;
+        }
+        let u0 = (allZlo - za) / dz, u1 = (allZhi - za) / dz;
+        if (u0 > u1) { const s = u0; u0 = u1; u1 = s; }
+        const iLo = Math.max(0, Math.floor(u0 * n) - 1), iHi = Math.min(n, Math.ceil(u1 * n) + 1);
+        const need = iHi - iLo + 1;
+        if (need <= 0) continue;
+        if (rn + need > rx.length) { rx = m._pfRx = growF32(rx, rn + need); ry = m._pfRy = growF32(ry, rn + need); }
+        if (tn + need > tx.length) { tx = m._pfTx = growF32(tx, tn + need); ty = m._pfTy = growF32(ty, tn + need); }
+        for (let i = iLo; i <= iHi; i++) {
+          const u = i / n, pz = za + dz * u;
+          const inR = pz <= rZhi && pz > rZlo, inT = pz <= tZhi && pz > tZlo;
+          if (!inR && !inT) continue;
+          const px = ax + dx * u, py = ay + dy * u;
+          if (inR) { rx[rn] = px; ry[rn++] = py; }
+          if (inT) { tx[tn] = px; ty[tn++] = py; }
+        }
+      }
+      const evalBand = (xs, ys, nP, toe, off) => {
+        let R = 0, front = 0;
+        for (let i = 0; i < nP; i++) { const y = ys[i]; if (y > R) R = y; if (-y > front) front = -y; }
+        const contact = [];
+        const lim = R - 1.0;
+        for (let i = 0; i < nP; i++) if (ys[i] > lim) contact.push(xs[i]);
+        let fingers = [];
+        if (contact.length) {
+          contact.sort((a, b) => a - b);
+          const gs = []; let st = contact[0], pv = contact[0];
+          for (let i = 1; i < contact.length; i++) { if (contact[i] - pv > 6) { gs.push([st, pv]); st = contact[i]; } pv = contact[i]; }
+          gs.push([st, pv]);
+          const lo = contact[0], hi = contact[contact.length - 1], span = hi - lo, mid = (lo + hi) / 2, ins = Math.max(half, Math.min(25.4, 0.2 * span));
+          if (span <= fwid) fingers = [mid];
+          else if (span < 2 * fwid) fingers = [mid - half, mid + half];
+          else if (gs.length >= 2) { const c0 = (gs[0][0] + gs[0][1]) / 2, c1 = (gs[gs.length - 1][0] + gs[gs.length - 1][1]) / 2; fingers = c1 - c0 >= fwid ? [c0, c1] : [Math.max(c0, lo + half), Math.min(c1, hi - half)]; }
+          else fingers = [lo + ins, hi - ins];
+        }
+        if (!fingers.length) return null;
+        let fr = { R, front, fingers };
+        if (fr.fingers.length < 2 && nP >= 4) {
+          const gap = 1.27, bin = 2, minOv = 12;
+          let x0 = 1e9, x1 = -1e9; for (let i = 0; i < nP; i++) { const x = xs[i]; if (x < x0) x0 = x; if (x > x1) x1 = x; }
+          const nb = Math.ceil((x1 - x0) / bin) + 1, prof = new Array(nb).fill(-1e9);
+          for (let i = 0; i < nP; i++) { const k = Math.round((xs[i] - x0) / bin); if (ys[i] > prof[k]) prof[k] = ys[i]; }
+          const rMax = half + gap;
+          const place = y => {
+            const ok = fx => {
+              let ov = 0;
+              let k0 = Math.floor((fx - rMax - x0) / bin); if (k0 < 0) k0 = 0;
+              let k1 = Math.ceil((fx + rMax - x0) / bin); if (k1 >= nb) k1 = nb - 1;
+              for (let k = k0; k <= k1; k++) {
+                if (prof[k] < -1e8) continue;
+                const x = x0 + k * bin;
+                if (Math.abs(x - fx) <= rMax && prof[k] > y + 0.5) return false;
+                if (Math.abs(x - fx) <= half && Math.abs(prof[k] - y) <= 0.5) ov += bin;
+              }
+              return ov >= minOv;
+            };
+            const cs = []; for (let fx = x0 - half; fx <= x1 + half; fx += 2) if (ok(fx)) cs.push(fx);
+            if (!cs.length) return null;
+            const a = cs[0], b = cs[cs.length - 1];
+            return b - a >= fwid ? { fingers: [a + Math.min(25.4, (b - a - fwid) / 4), b - Math.min(25.4, (b - a - fwid) / 4)], spread: b - a } : { fingers: [(a + b) / 2], spread: 0 };
+          };
+          const lvSet = new Set(); for (let k = 0; k < nb; k++) if (prof[k] > -1e8) { const v = Math.round(prof[k] * 2) / 2; if (v < R - 0.5) lvSet.add(v); }
+          const levels = [...lvSet].sort((a, b) => b - a);
+          for (let li = 0; li < levels.length && li < 12; li++) {
+            const y0 = levels[li], ys2 = [];
+            for (let k = 0; k < nb; k++) if (Math.abs(prof[k] - y0) <= 0.5) ys2.push(prof[k]);
+            if (ys2.length * bin < fwid) continue;
+            ys2.sort((a, b) => a - b); const y = ys2[ys2.length >> 1], pl = place(y);
+            if (!pl || pl.fingers.length < 2 || pl.spread < 25.4) continue;
+            fr = { R: y, fingers: pl.fingers, front, level: true }; break;
+          }
+        }
+        const R2 = fr.R, Rr = R2 + off, ci = [];
+        const cxs = [];
+        for (let i = 0; i < nP; i++) if (ys[i] > R2 - 1 && ys[i] < R2 + 1) cxs.push(xs[i]);
+        if (cxs.length) {
+          cxs.sort((a, b) => a - b);
+          let st = cxs[0], pv = cxs[0];
+          for (let i = 1; i < cxs.length; i++) { if (cxs[i] - pv > 3) { ci.push([st, pv]); st = cxs[i]; } pv = cxs[i]; }
+          ci.push([st, pv]);
+        }
+        return { R: R2, Rr, zo: toe ? t : 0, fr, ci };
+      };
+      baseF = { riser: evalBand(rx, ry, rn, false, 0), toe: evalBand(tx, ty, tn, true, foot) };
+      pc.fingerBase.set(fbKey, baseF);
+    }
+
+    const punCP = getPunchCompiled(op.punch);
+    const blocks = (op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]);
+    const dblocks = (op.dieBlocks || op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]);
+    const dY0 = dieCP.minY, dY1 = dieCP.maxY, pY0 = punCP.minY, pY1 = punCP.maxY;
     const res = {};
     for (const orient of ['riser', 'toe']) {
-      const toe = orient === 'toe', zlo = toe ? t - below : -0.5, zhi = toe ? t + 0.3 : fh, off = toe ? foot : 0, pts = []; let zo = toe ? t : 0;
-      for (let e = 0; e < E.length; e += 2) {
-        const a = E[e], c = E[e + 1]; if (Math.min(Z[a], Z[c]) > zhi || Math.max(Z[a], Z[c]) < zlo) continue;
-        const dx = X[c] - X[a], dy = Y[c] - Y[a], dz = Z[c] - Z[a], n = Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / 1.5));
-        for (let i = 0; i <= n; i++) { const u = i / n; pts.push([X[a] + dx * u, Y[a] + dy * u, Z[a] + dz * u]); }
-      }
-      let fr = SM.fingerRef(pts, mach, zlo, zhi); if (!fr.fingers.length) { res[orient] = null; continue; }
-      // a narrow nub that sticks out farthest is a poor stop: the operator cannot hold the part square on one finger. When a wider
-      // straight stretch of the edge a little closer to the die takes two fingers that stay clear of the nub, register there instead.
-      { const lv = SM.fingerLevel(pts, mach, zlo, zhi, fr); if (lv) { fr = Object.assign({}, fr, lv); } }
-      const R = fr.R, Rr = R + off, ci = [];
-      // upper edge: the lower finger sticks out a finger-foot (1") in front of it. That nose must stay behind the die, also when the
-      // fingers sit beside a short tool stack; a short flange that would bring it in over the die uses the lower edge instead
-      if (!toe && R - foot < die.width / 2 + 0.01) { res[orient] = null; continue; }   // shop rule: upper edge only when the lower finger (X) is at least half the die width behind the die centre
-      // lower edge in front of the back of the die (X < die half width): the machine raises R until the bottom of the lower finger clears the die top
-      // R for the lower edge, as BendCut sets it: lower edge over the die (X < die half width) -> raise until the finger bottom sits on
-      // the die top (R = finger depth, no gap: the fingers pivot); otherwise centre the sheet thickness on the lower finger's face
-      if (toe) zo = R < die.width / 2 ? below + (mach.fingerLift != null ? mach.fingerLift : 0.254) : (below + t) / 2;   // over the die: 0.010 in clear of the die top { const xs = pts.filter(q => q[1] > R - 1 && q[1] < R + 1 && q[2] <= zhi && q[2] > zlo).map(q => q[0]).sort((a, b) => a - b); let st = xs[0], pv = xs[0]; for (let i = 1; i < xs.length; i++) { if (xs[i] - pv > 3) { ci.push([st, pv]); st = xs[i]; } pv = xs[i]; } if (xs.length) ci.push([st, pv]); }
-      const hits = fx => {   // finger solid (riser at Rr, ledge top at zo) against the die and the punch at every stroke sample
-        const overD = dblocks.some(bk => fx + half > bk[0] && fx - half < bk[1]), overP = blocks.some(bk => fx + half > bk[0] && fx - half < bk[1]);
-        if (!overD && !overP) return false;
-        for (let y = Rr - foot; y <= Rr + body; y += 3) for (let z = -below; z <= fh; z += 3) {
-          if (y < Rr && z > 0) continue; const zw = z + zo;
-          if (overD && (gm > 0 ? (pip(dieP, y, zw) || distEdges(dieP, y, zw) < gm) : inside(dieP, y, zw, 0.5))) return true;
-          if (overP) for (let q = 0; q < pun.length; q++) if (inside(pun[q], y, zw, 0.5)) return true;
+      const bf = baseF[orient];
+      if (!bf || (!bf.zo && bf.R - foot < die.width / 2 - 0.5)) { res[orient] = null; continue; }
+      const toe = orient === 'toe';
+      const R = bf.R, Rr = bf.Rr, fr = bf.fr, ci = bf.ci;
+      const zo = toe ? (R < die.width / 2 ? below + (mach.fingerLift != null ? mach.fingerLift : 0.254) : (below + t) / 2) : 0;   // over the die: 0.010 in clear of the die top
+      let dieHit = false, punHit = false;
+      const checkDie = Rr + body >= dY0 && Rr - foot <= dY1;
+      const checkPun = Rr + body >= pY0 && Rr - foot <= pY1;
+      if (checkDie || checkPun) {
+        for (let y = Rr - foot; y <= Rr + body; y += 3) {
+          const tryDie = checkDie && y >= dY0 && y <= dY1;
+          const tryPun = checkPun && y >= pY0 && y <= pY1;
+          if (!tryDie && !tryPun) continue;
+          for (let z = -below; z <= fh; z += 3) {
+            if (y < Rr && z > 0) continue;
+            const zw = z + zo;
+            if (!dieHit && tryDie && (gm > 0 ? (pipFast(dieCP, y, zw) || distEdges(dieP, y, zw) < gm) : insideFast(dieCP, y, zw, 0.25))) dieHit = true;
+            if (!punHit && tryPun) {
+              for (let q = 0; q < op.tips.length; q++) {
+                if (insideFast(punCP, y, zw - op.tips[q], 0.25)) { punHit = true; break; }
+              }
+            }
+            if ((!checkDie || dieHit) && (!checkPun || punHit)) break;
+          }
+          if ((!checkDie || dieHit) && (!checkPun || punHit)) break;
         }
+      }
+      const hits = fx => {
+        if (dieHit && dblocks.some(bk => fx + half > bk[0] && fx - half < bk[1])) return true;
+        if (punHit && blocks.some(bk => fx + half > bk[0] && fx - half < bk[1])) return true;
         return false;
       };
       const chosen = [];
@@ -1010,8 +1833,6 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
         cand.sort((a, b) => Math.abs(a - f0) - Math.abs(b - f0));
         const fx = cand.find(c => !hits(c) && chosen.every(o => Math.abs(c - o) >= fwid - 0.01)); if (fx != null) chosen.push(fx);
       });
-      // every other spot along the contact edge where a finger fits clear of the tools: the gauge check can move a finger there
-      // when the part, swinging up, would hit it where it stands (for example under a flange beside the bend that is not bent yet)
       const cands = []; ci.forEach(iv => { const ov = Math.min(6, (iv[1] - iv[0]) / 2), a0 = iv[0] + ov - half, a1 = iv[1] - ov + half; for (let x = a0; x <= a1 + 1e-6; x += Math.max(4, (a1 - a0) / 40 || 4)) if (!hits(x)) cands.push(x); });
       res[orient] = chosen.length ? { R, front: fr.front, fingers: chosen.sort((a, b) => a - b), z: zo, cands, level: !!fr.level } : null;
     }
@@ -1036,24 +1857,31 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   // reported as blocked just because it needs an unusual punch; such a choice is flagged on the step card and costs more in the plan
   const restP = cfg.forcePunch ? [] : cfg.punches.filter(p => !plist0.includes(p) && canStack(p)).sort((a, b) => (a.penalty || 0) - (b.penalty || 0)).map(p => Object.assign({}, p, { fallback: true, penalty: (p.penalty || 0) + 10 }));
   plist = plist.concat(restP);
+  const tiers = [
+    l => l.kind === 'single' && (l.pref || (!l.shift && !l.demote)),
+    l => l.kind === 'single' && !l.pref && (l.shift || l.demote),
+    l => l.kind === 'split',
+  ];
   for (let k = 0; k < plist.length && !chosen; k++) {
-    const pu = plist[k]; let mine = [];
+    const pu = plist[k];
     // a gooseneck can be mounted either way round: unless Setup fixes it, try both and keep the one that registers an unbent edge
     const variants = pu.throat && cfg.gooseRelief !== 'front' && cfg.gooseRelief !== 'back' ? [Object.assign({}, pu, { reliefBack: false }), Object.assign({}, pu, { reliefBack: true })] : [pu];
-    for (const pv of variants) { let mv = [];
-      for (const kinds of [l => l.kind === 'single' && (l.pref || (!l.shift && !l.demote)), l => l.kind === 'single' && !l.pref && (l.shift || l.demote), l => l.kind === 'split']) { if (mv.some(o => !o.reasons.length)) break; mv = mv.concat(runPunch(pv, kinds)); }
-      mine = mine.concat(mv); }
-    if (tons > mach.tonLimit) mine.forEach(o => o.reasons.push('needs ' + tons.toFixed(1) + ' tons, limit ' + mach.tonLimit));
-    all = all.concat(mine);
-    const good = mine.filter(o => !o.reasons.length);
-    good.sort((a, b) => (sc(a) - sc(b)) || (a.soft.length - b.soft.length) || (a.R - b.R));
-    for (const o of good) {
-      const dc = denseCheck(o);
-      if (dc) { o.reasons.push('a part of the sheet hits ' + dc.what + ' (' + Math.round(dc.at * 100) + '% through the stroke)'); o.hitInfo = dc; continue; }
-      const fit = placeFingers(o); o.fingerOK = fit;
-      const d = fit.riser || fit.toe;
-      if (d) { chosen = o; o.R = d.R; o.backLeg = d.R; o.fingers = d.fingers; o.fingerZ = d.z || 0; o.fingerPos = fit.riser ? undefined : 'toe'; if (d.front != null) o.frontLeg = Math.max(o.frontLeg, d.front); break; }
-      o.reasons.push('the back gauge fingers cannot clear the die or punch (back leg ' + (o.R / 25.4).toFixed(2) + '")');
+    for (let ti = 0; ti < tiers.length && !chosen; ti++) {
+      const kinds = tiers[ti];
+      let mv = [];
+      for (const pv of variants) mv = mv.concat(runPunch(pv, kinds));
+      if (tons > mach.tonLimit) mv.forEach(o => o.reasons.push('needs ' + tons.toFixed(1) + ' tons, limit ' + mach.tonLimit));
+      all = all.concat(mv);
+      const good = mv.filter(o => !o.reasons.length);
+      good.sort((a, b) => (sc(a) - sc(b)) || (a.soft.length - b.soft.length) || (a.R - b.R));
+      for (const o of good) {
+        const dc = denseCheck(o);
+        if (dc) { o.reasons.push('a part of the sheet hits ' + dc.what + ' (' + Math.round(dc.at * 100) + '% through the stroke)'); o.hitInfo = dc; continue; }
+        const fit = placeFingers(o); o.fingerOK = fit;
+        const d = fit.riser || fit.toe;
+        if (d) { chosen = o; o.R = d.R; o.backLeg = d.R; o.fingers = d.fingers; o.fingerZ = d.z || 0; o.fingerPos = fit.riser ? undefined : 'toe'; if (d.front != null) o.frontLeg = Math.max(o.frontLeg, d.front); break; }
+        o.reasons.push('the back gauge fingers cannot clear the die or punch (back leg ' + (o.R / 25.4).toFixed(2) + '")');
+      }
     }
   }
   out.options = all;
@@ -1081,18 +1909,27 @@ SM.gaugeCheck = function (m, cfg, g, formed, b, die, orient, sol) {
   const sw = (mach.slotW || 31.78) / 2, sd = mach.slotD || 29.2, rr = (fh + below) / 2, cz = (fh - below) / 2;
   const off = toe ? foot : 0, zo = toe ? (sol && sol.z != null ? sol.z : t) : 0;     // riser position = contact R + off; the whole finger is lifted by zo in toe mode
   const margin = mach.gaugeMargin != null ? mach.gaugeMargin : 6.35;   // safety clearance past the farthest point the flange reaches
-  const E = SM.edgeList(m), nV = m.nV, bx = new Float32Array(nV), by = new Float32Array(nV), bz = new Float32Array(nV);
+  const ug = SM.uniqueGeom(m), E = ug.edgeList, uV = ug.uniqV, nU = uV.length, nV = m.nV, bx = new Float32Array(nV), by = new Float32Array(nV), bz = new Float32Array(nV);
   const pkey = [m.groups.indexOf(g), [...(formed || [])].join(','), b.flip, die && die.id, zo, b.xc].join('|');
   m._gpose = m._gpose || new Map(); let poses = m._gpose.get(pkey);
   if (!poses) { poses = []; if (m._gpose.size > 24) m._gpose.clear(); m._gpose.set(pkey, poses);
   for (let k = 0; k < N; k++) {
-    const bp = SM.brakePose(m, g, formed, k / (N - 1), b.flip, die, []), P = bp.pose.pos;
+    const bp = SM.brakePose(m, g, formed, k / (N - 1), b.flip, die, [], null, true, uV), P = bp.pose.pos;
     const bxk = new Float32Array(nV), byk = new Float32Array(nV), bzk = new Float32Array(nV);
-    for (let v = 0; v < nV; v++) { const q = bp.toBrake([P[3 * v], P[3 * v + 1], P[3 * v + 2]]); bxk[v] = q[0] - b.xc; byk[v] = q[1]; bzk[v] = q[2] - zo; }
+    const M = bp.inv, sg2 = bp.sgn, zo2 = bp.zOrigin, xoff = b.xc;
+    for (let ui = 0; ui < nU; ui++) {
+      const v = uV[ui], v3 = 3 * v, px = P[v3], py = P[v3 + 1], pz = P[v3 + 2];
+      bxk[v] = sg2 * (M[8] * px + M[9] * py + M[10] * pz + M[11]) - xoff;
+      byk[v] = sg2 * (M[0] * px + M[1] * py + M[2] * pz + M[3]);
+      bzk[v] = M[4] * px + M[5] * py + M[6] * pz + M[7] + zo2 - zo;
+    }
     poses.push([bxk, byk, bzk]);
   } }
   const R0 = sol.R, fingers = sol.fingers;
   if (!fingers.length) return null;
+  let minFx = -130, maxFx = 130;
+  for (let f = 0; f < fingers.length; f++) { if (fingers[f] - half < minFx) minFx = fingers[f] - half; if (fingers[f] + half > maxFx) maxFx = fingers[f] + half; }
+  const zLo = Math.min(-below, -20 - zo), zHi = Math.max(fh, 30 - zo);
   const out = { orient: toe ? 'toe' : 'riser', R0, fingers, hit: false };
   // Ratha finger in its own frame (riser face at y = Rr, ledge top at z = 0): 3 in body behind the riser with a fork and 5/16 pin at the back
   const need = (x, y, z, Rr, fx) => {
@@ -1111,7 +1948,8 @@ SM.gaugeCheck = function (m, cfg, g, formed, b, die, orient, sol) {
     const Rr = Rg + off; let mx = -1e18, hit = false, dep = 0;
     for (let e = 0; e < E.length; e += 2) {
       const a = E[e], c = E[e + 1];
-      if (Math.max(by[a], by[c]) <= Rr - foot || Math.min(bz[a], bz[c]) >= fh || Math.max(bz[a], bz[c]) <= -below) continue;
+      if ((bx[a] <= minFx && bx[c] <= minFx) || (bx[a] >= maxFx && bx[c] >= maxFx)) continue;
+      if (Math.max(by[a], by[c]) <= Rr - foot || Math.min(bz[a], bz[c]) >= zHi || Math.max(bz[a], bz[c]) <= zLo) continue;
       const ax = bx[a], ay = by[a], az = bz[a], dx = bx[c] - ax, dy = by[c] - ay, dz = bz[c] - az, len = Math.hypot(dx, dy, dz), n = Math.max(1, Math.ceil(len / 1.5));
       for (let i = 0; i <= n; i++) {
         const u = i / n, x = ax + dx * u, y = ay + dy * u, z = az + dz * u;
@@ -1139,12 +1977,14 @@ SM.gaugeCheck = function (m, cfg, g, formed, b, die, orient, sol) {
 SM.gaugeSelect = function (m, cfg, step) {
   const e = step.eval, b = e.best, g = m.groups[step.group];
   if (!e.ok) return { eval: e, gauge: null };
-  const fo = b.fingerOK || { riser: { R: b.R, fingers: b.fingers } };
-  const cost = r => !r ? 1e9 : r.hit ? r.delta + (r.pFirst <= 0 ? 60 : 0) + (r.exceeds ? 200 : 0) : 0;
-  // a finger the part would hit: move it along the edge to a spot the part never swings into, so no retract is needed
+  const rawFo = b.fingerOK || { riser: { R: b.R, fingers: b.fingers } };
+  const ov = cfg.stepOverrides && cfg.stepOverrides[step.group];
+  const shiftMm = ov && ov.fingerOffset ? Number(ov.fingerOffset) || 0 : 0;
+  const shiftSol = s => !s ? null : (!shiftMm ? s : Object.assign({}, s, { fingers: s.fingers.map(fx => fx + shiftMm), moved: true, customOffset: shiftMm }));
+  const fo = { riser: shiftSol(rawFo.riser), toe: shiftSol(rawFo.toe) };
   const fwid = cfg.machine.fingerWidth || 50.8;
   const relocate = (orient, sol, r) => {
-    if (!r || !r.hit || !sol || !sol.cands || !sol.cands.length) return [sol, r];
+    if (shiftMm || !r || !r.hit || !sol || !sol.cands || !sol.cands.length) return [sol, r];
     const ok1 = c => { const q = SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, orient, Object.assign({}, sol, { fingers: [c] })); return q && !q.hit; };
     const clear = sol.cands.filter(c => ok1(c) && ok1(c - 1.27) && ok1(c + 1.27));   // 0.05 in to spare on each side, so the part cannot clip a finger set slightly off
     if (!clear.length) return [sol, r];
@@ -1161,12 +2001,14 @@ SM.gaugeSelect = function (m, cfg, step) {
   if (A && A.hit) { const [s2, r2] = relocate('riser', fo.riser, A); if (s2 !== fo.riser) { fo.riser = s2; A = r2; } }
   let pick = A, alt = null;
   // upper or lower edge picked by the operator for this bend on the Steps tab
-  const want = cfg.bendTools && cfg.bendTools[g.id] && cfg.bendTools[g.id].finger;
+  const want = (ov && (ov.fingerPos === 'toe' || ov.fingerPos === 'riser')) ? ov.fingerPos : (cfg.bendTools && cfg.bendTools[g.id] && cfg.bendTools[g.id].finger);
   let fingerMiss = false;
   if (want === 'toe' || want === 'riser') {
     let B = want === 'toe' && fo.toe ? SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe) : null;
     if (B && B.hit) { const [s2, r2] = relocate('toe', fo.toe, B); if (s2 !== fo.toe) { fo.toe = s2; B = r2; } }
     if (want === 'toe' && B) pick = B; else if (want === 'riser' && A) pick = A; else fingerMiss = true;
+    if (want === 'riser' && fo.toe) alt = SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe);
+    else if (want === 'toe') alt = A;
   }
   if ((!want || fingerMiss) && (!A || A.hit)) {
     let B = fo.toe ? SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe) : null;
@@ -1176,7 +2018,8 @@ SM.gaugeSelect = function (m, cfg, step) {
   }
   if (!pick) return { eval: e, gauge: null };
   const sol = pick.orient === 'toe' ? fo.toe : fo.riser;
-  const ev = Object.assign({}, e, { best: Object.assign({}, b, { R: sol.R, backLeg: sol.R, fingers: sol.fingers, fingerZ: sol.z || 0, fingerPos: pick.orient === 'toe' ? 'toe' : undefined, fingersMoved: !!sol.moved, fingersLevel: !!sol.level, userFinger: !!want && !fingerMiss, fingerMiss: fingerMiss ? want : null }) });
+  const cands = sol.cands && sol.cands.length ? [Math.min(...sol.cands), Math.max(...sol.cands)] : null;
+  const ev = Object.assign({}, e, { best: Object.assign({}, b, { R: sol.R, backLeg: sol.R, fingers: sol.fingers, fingerZ: sol.z || 0, fingerPos: pick.orient === 'toe' ? 'toe' : undefined, fingersMoved: !!sol.moved, fingersLevel: !!sol.level, userFinger: !!want && !fingerMiss, fingerMiss: fingerMiss ? want : null, hasRiser: !!fo.riser, hasToe: !!fo.toe, fingerOffset: shiftMm, fingerCands: cands }) });
   const gauge = pick.hit ? Object.assign({}, pick, { alt: alt && alt.hit ? { orient: alt.orient, delta: alt.delta, pFirst: alt.pFirst } : (alt ? { orient: alt.orient, delta: 0, clear: true } : null) }) : null;
   return { eval: ev, gauge };
 };
@@ -1198,7 +2041,7 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
   // every stack some bend needs on its own; a shorter bend can reuse a longer stack by sliding the part to one end of it
   // candidate stacks: what each bend would use on its own, plus the next-best choices (so e.g. one 4.5 in stack can serve every bend)
   const stacks = []; { const seen = new Set(), add = st => { if (st && !st.split && !seen.has(st.parts.join('+'))) { seen.add(st.parts.join('+')); stacks.push({ length: st.length, parts: st.parts, gap: st.gap || 0 }); } };
-    for (let gi = 0; gi < n; gi++) { const e = ev(0, gi); add(e.stack); if (e.span) { const l = SM.toolStacks(cfg, e.span, e.pool); if (l.length) { add(l[0]); add(l.slice().sort((a, b) => a.length - b.length || a.count - b.count)[0]); } } } stacks.sort((a, b) => a.length - b.length); }
+    for (let gi = 0; gi < n; gi++) { const e = ev(0, gi); add(e.stack); if (e.span) { const l = SM.toolStacks(cfg, e.span, e.pool); if (l.length) { add(l[0]); add(l.slice().sort((a, b) => (a.gap ? 1 : 0) - (b.gap ? 1 : 0) || a.length - b.length || a.count - b.count)[0]); } } } stacks.sort((a, b) => a.length - b.length); }
   const fMemo = new Map(), eMemo = new Map(), keyStacks = new Map();
   const skey = st => st.parts.join('+');
   // one bend with a given stack already in the brake: shared punch+die, or only the die (punch matched to the bend), or only the punch
@@ -1242,11 +2085,14 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
   const finish = (order, evs, cost, approximate) => {
     const steps = []; let S = 0;
     order.forEach((gi, i) => { steps.push({ group: gi, formedBefore: new Set(order.slice(0, i)), eval: evs[i] }); S |= 1 << gi; });
-    steps.forEach(q => { const r = SM.gaugeSelect(m, cfg, q); q.eval = r.eval; q.gauge = r.gauge; });
+    steps.forEach(q => {
+      const r = SM.gaugeSelect(m, cfg, q); q.eval = r.eval; q.gauge = r.gauge;
+      if (q.eval && q.eval.span && q.eval.pool) q.eval.altStacks = SM.toolStacks(cfg, q.eval.span, q.eval.pool).slice(0, 6).map(a => a.parts);
+    });
     let changes = 0; steps.forEach((q, i) => { q.setup = SM.setupKey(q.eval); q.toolChange = i > 0 && q.setup !== steps[i - 1].setup;
       if (q.toolChange) { changes++; const a = steps[i - 1].setup.split('||'), b = q.setup.split('||'); q.changePunch = a[0] !== b[0]; q.changeDie = a[1] !== b[1]; } });
     steps.forEach((q, i) => { if (!q.toolChange) return; const pst = steps[i - 1].eval.stack, e0 = [ev([...q.formedBefore].reduce((a, g) => a | (1 << g), 0), q.group)];
-      const why = pst && !pst.split && e0 && e0[0].reuseFail && e0[0].reuseFail[pst.parts.join('+')]; if (why) q.changeWhy = { stack: pst.parts, reason: why }; });
+      const why = (q.eval && q.eval.reuseFail && pst && !pst.split && q.eval.reuseFail[pst.parts.join('+')]) || (pst && !pst.split && e0 && e0[0].reuseFail && e0[0].reuseFail[pst.parts.join('+')]); if (why) q.changeWhy = { stack: pst.parts, reason: why }; });
     const r = { order, steps, cost, feasible: steps.every(q => q.eval.ok), toolChanges: changes }; if (approximate) r.approximate = true; return r;
   };
   // an operator's own order (a permutation of the bend groups): plan tools and gauge for that order only
@@ -1269,23 +2115,40 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
     const win = beam[0];
     return finish(win.order, win.evs, win.cost, true);
   }
-  const solve = (S, last, key) => {
-    const mk = S * 64 + (last + 1) + '|' + key; if (memo.has(mk)) return memo.get(mk);
-    if (S === full) { const r = { cost: 0, next: null }; memo.set(mk, r); return r; }
-    let bestR = { cost: 1e17, next: null, e: null };
+  let bestFullCost = 1e17;
+  const solve = (S, last, key, gCost) => {
+    const mk = S * 64 + (last + 1) + '|' + key;
+    const hit = memo.get(mk);
+    if (hit && gCost >= hit.minG - 1e-9) return hit;
+    if (S === full) {
+      if (gCost < bestFullCost) bestFullCost = gCost;
+      const r = { cost: 0, next: null, minG: -1 }; memo.set(mk, r); return r;
+    }
+    let bestR = { cost: 1e17, next: null, e: null, minG: -1 }, anyPruned = false;
     for (let gi = 0; gi < n; gi++) {
       if (S & (1 << gi) || !allowed(S, gi)) continue;
-      for (const e of options(S, gi, key)) {
-        const sub = solve(S | (1 << gi), gi, e.key);
-        const c = trans(last, gi) + toolC(key, e.key) + penOf(e, S, gi) + sub.cost + 0.001 * gi;
-        if (c < bestR.cost - 1e-9) bestR = { cost: c, next: gi, e };
+      if (gCost + trans(last, gi) + 0.001 * gi >= bestFullCost + 1e-7) { anyPruned = true; continue; }
+      const optsList = options(S, gi, key);
+      for (const e of optsList) {
+        const stepC = trans(last, gi) + toolC(key, e.key) + penOf(e, S, gi) + 0.001 * gi;
+        if (gCost + stepC >= bestFullCost + 1e-7) { anyPruned = true; continue; }
+        const sub = solve(S | (1 << gi), gi, e.key, gCost + stepC);
+        const c = stepC + sub.cost;
+        if (c < bestR.cost - 1e-9) bestR = { cost: c, next: gi, e, minG: -1 };
       }
+      if (S === 0 && onProgress) onProgress((gi + 1) / n);
     }
-    memo.set(mk, bestR); return bestR;
+    bestR.minG = anyPruned ? gCost : -1;
+    memo.set(mk, bestR);
+    return bestR;
   };
-  const order = [], evs = []; let S = 0, last = -1, key = null;
-  const r0 = solve(0, -1, null);
-  while (S !== full) { const r = solve(S, last, key); order.push(r.next); evs.push(r.e); S |= 1 << r.next; last = r.next; key = r.e.key; }
+  const order = [], evs = []; let S = 0, last = -1, key = null, curG = 0;
+  const r0 = solve(0, -1, null, 0);
+  while (S !== full) {
+    const r = solve(S, last, key, curG);
+    curG += trans(last, r.next) + toolC(key, r.e.key) + penOf(r.e, S, r.next) + 0.001 * r.next;
+    order.push(r.next); evs.push(r.e); S |= 1 << r.next; last = r.next; key = r.e.key;
+  }
   return finish(order, evs, r0.cost, false);
 };
 
@@ -1304,6 +2167,99 @@ SM.planSequence = function (m, cfg, onProgress, fixed) {
     if (r2.feasible && (r2.toolChanges || 0) < (r.toolChanges || 0)) { r2.unifiedPunch = id; r = r2; }
   }
   return r;
+};
+
+/* Helpers for parallel worker-pool planning (exact shared semantics with planSequence0 beam search). */
+SM.beamInitStacks = function (m, cfg, giList) {
+  const out = [];
+  for (const gi of giList) {
+    const e = SM.evaluateBend(m, cfg, m.groups[gi], new Set());
+    const add = st => { if (st && !st.split) out.push({ length: st.length, parts: st.parts, gap: st.gap || 0 }); };
+    add(e.stack);
+    if (e.span) {
+      const l = SM.toolStacks(cfg, e.span, e.pool);
+      if (l.length) {
+        add(l[0]);
+        add(l.slice().sort((a, b) => (a.gap ? 1 : 0) - (b.gap ? 1 : 0) || a.length - b.length || a.count - b.count)[0]);
+      }
+    }
+  }
+  return out;
+};
+SM.beamEvalSlice = function (m, cfg, beamSlice, stacks, keyStacksArr, fixed) {
+  const n = m.groups.length;
+  const fx = Array.isArray(fixed) && fixed.length === n && new Set(fixed).size === n && fixed.every(x => Number.isInteger(x) && x >= 0 && x < n) ? fixed : null;
+  const allowed = (S, gi) => !fx || fx[popc(S)] === gi;
+  const formedOf = S => { const f = new Set(); m.groups.forEach(g => { if (S & (1 << g.id)) f.add(g.id); }); return f; };
+  const evalMemo = new Map(), eMemo = new Map(), fMemo = new Map();
+  const keyStacks = new Map(keyStacksArr || []);
+  const skey = st => st.parts.join('+');
+  const ev = (S, gi) => { const k = S + ':' + gi; if (!evalMemo.has(k)) evalMemo.set(k, SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S))); return evalMemo.get(k); };
+  const reuse = (S, gi, st) => {
+    const k = S + ':' + gi + ':' + skey(st); if (eMemo.has(k)) return eMemo.get(k);
+    const e0 = ev(S, gi), out = [];
+    if (e0.span && st.length + SM.shortMax(cfg) + 0.01 >= e0.span && !(e0.stack && !e0.stack.split && skey(e0.stack) === skey(st))) {
+      const e = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { stack: st });
+      if (e.ok) out.push(e);
+      else {
+        const base = e0.ok && e0.stack && !e0.stack.split ? e0.stack : null;
+        if (base && st.length > base.length) {
+          const e2 = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { dieStack: st, base }); if (e2.ok && e2.dieStack) out.push(e2);
+          const e3 = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { punchStack: st, base }); if (e3.ok && e3.punchWide) out.push(e3);
+        }
+        e0.reuseFail = e0.reuseFail || {}; const rs = [].concat(...(e.options || []).map(o => o.reasons || []));
+        e0.reuseFail[skey(st)] = rs.find(r => /beside this bend/.test(r)) || (e.best && e.best.reasons && e.best.reasons[0]) || 'collision';
+      }
+    }
+    out.forEach(e => { e.key = SM.setupKey(e); keyStacks.set(e.key, [e.stack, e.dieStack || e.stack]); if (e0.reuseFail) e.reuseFail = e0.reuseFail; });
+    eMemo.set(k, out); return out;
+  };
+  const options = (S, gi, key) => {
+    const k = S + ':' + gi + '|' + key; if (fMemo.has(k)) return fMemo.get(k);
+    const e0 = ev(S, gi); e0.key = SM.setupKey(e0); keyStacks.set(e0.key, [e0.stack, e0.dieStack || e0.stack]);
+    const list = [e0], cand = key == null || key.includes('split:') ? stacks : (keyStacks.get(key) || []).filter(st => st && !st.split);
+    const seen = new Set(); cand.forEach(st => { if (seen.has(skey(st))) return; seen.add(skey(st)); reuse(S, gi, st).forEach(e => list.push(e)); });
+    fMemo.set(k, list); return list;
+  };
+  const penOf = (e, S, gi) => 0.05 * popc(S) * m.groups[gi].theta / (Math.PI / 2) + (e.ok ? (e.best.soft.length ? 4 : 0) + (e.best.angledContact ? 8 : 0) + (e.best.foldedContact ? 0.75 : 0) + (e.best.punch.penalty || 0) + (e.best.layoutPen || 0) : 1000 + e.best.reasons.length * 100);
+  const trans = (a, b) => { if (a < 0) return 0; const A = m.groups[a], B = m.groups[b]; let c = 0; if (A.dir !== B.dir) c += 3; if (Math.abs(dot(A.axis, B.axis)) < 0.999) c += 1; return c; };
+  const pieces = half => { const t = half.slice(half.indexOf(':') + 1); if (!t) return 1; if (t.startsWith('split:')) { try { return [].concat(...JSON.parse(t.slice(6))).length; } catch (e) { return 2; } } return t.split('+').length; };
+  const toolC = (k0, k1) => { const b = k1.split('||'); if (k0 == null) return SM.TOOL_PIECE_COST * (pieces(b[0]) + pieces(b[1])); if (k0 === k1) return 0; const a = k0.split('||');
+    return (a[0] !== b[0] ? SM.TOOL_CHANGE_COST + SM.TOOL_PIECE_COST * pieces(b[0]) : 0) + (a[1] !== b[1] ? SM.TOOL_CHANGE_COST + SM.TOOL_PIECE_COST * pieces(b[1]) : 0); };
+  const nxt = new Map();
+  for (const b of beamSlice) {
+    const gis = b.giList || null;
+    for (let idx = 0, lim = gis ? gis.length : n; idx < lim; idx++) {
+      const gi = gis ? gis[idx] : idx;
+      if (b.S & (1 << gi) || !allowed(b.S, gi)) continue;
+      options(b.S, gi, b.key).forEach(e => {
+        const c = b.cost + trans(b.last, gi) + toolC(b.key, e.key) + penOf(e, b.S, gi) + 0.001 * gi, S2 = b.S | (1 << gi), k = S2 * 64 + gi + '|' + e.key;
+        if (!nxt.has(k) || nxt.get(k).cost > c) nxt.set(k, { S: S2, last: gi, key: e.key, cost: c, bIdx: b.bIdx, gi, ev: e });
+      });
+    }
+  }
+  return { cands: [...nxt.values()].sort((a, b) => a.cost - b.cost).slice(0, 12), keyStacks: [...keyStacks.entries()] };
+};
+SM.finishBeamPlan = function (m, cfg, order, evs, cost) {
+  const steps = [];
+  order.forEach((gi, i) => { steps.push({ group: gi, formedBefore: new Set(order.slice(0, i)), eval: evs[i] }); });
+  steps.forEach(q => {
+    const r = SM.gaugeSelect(m, cfg, q); q.eval = r.eval; q.gauge = r.gauge;
+    if (q.eval && q.eval.span && q.eval.pool) q.eval.altStacks = SM.toolStacks(cfg, q.eval.span, q.eval.pool).slice(0, 6).map(a => a.parts);
+  });
+  let changes = 0; steps.forEach((q, i) => { q.setup = SM.setupKey(q.eval); q.toolChange = i > 0 && q.setup !== steps[i - 1].setup;
+    if (q.toolChange) { changes++; const a = steps[i - 1].setup.split('||'), b = q.setup.split('||'); q.changePunch = a[0] !== b[0]; q.changeDie = a[1] !== b[1]; } });
+  steps.forEach((q, i) => {
+    if (!q.toolChange) return;
+    const pst = steps[i - 1].eval.stack;
+    if (pst && !pst.split && q.eval && q.eval.reuseFail && q.eval.reuseFail[pst.parts.join('+')]) {
+      q.changeWhy = { stack: pst.parts, reason: q.eval.reuseFail[pst.parts.join('+')] };
+    } else if (pst && !pst.split) {
+      const e0 = SM.evaluateBend(m, cfg, m.groups[q.group], q.formedBefore);
+      if (e0 && e0.reuseFail && e0.reuseFail[pst.parts.join('+')]) q.changeWhy = { stack: pst.parts, reason: e0.reuseFail[pst.parts.join('+')] };
+    }
+  });
+  return { order, steps, cost, feasible: steps.every(q => q.eval.ok), toolChanges: changes, approximate: true };
 };
 
 SM.R2D = R2D; SM.D2R = D2R;
