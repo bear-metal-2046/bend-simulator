@@ -51,6 +51,7 @@ button, select, input { font: inherit; color: inherit; }
 .btn { appearance: none; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 7px 12px; cursor: pointer; font-weight: 500; }
 .btn:hover { border-color: var(--muted); }
 .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn:disabled { opacity: .45; cursor: not-allowed; pointer-events: none; }
 .top .btn { background: #1d1d1b; border-color: #3a3a36; color: #f2f2ec; }
 .top .btn.primary { background: var(--brand-ink); color: #111; border-color: var(--brand-ink); }
 .btn:focus-visible, .tab:focus-visible, .step:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -391,4 +392,4 @@ td:first-child, th:first-child { padding-left: 0; }
 <script src="punchholder.js?v=7"></script>
 <script src="occt-import-js.js"></script>
 <script type="importmap">{"imports":{"three":"./three.module.js"}}</script>
-<script type="module" src="app.js?v=7"></script>
+<script type="module" src="app.js?v=8"></script>

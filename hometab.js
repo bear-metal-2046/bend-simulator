@@ -496,6 +496,8 @@ export function initHomeView({
     if (mainEl) mainEl.hidden = state.open;
     const btn = $('homeBtn');
     if (btn) btn.setAttribute('aria-pressed', state.open ? 'true' : 'false');
+    const ptag = $('ptag');
+    if (ptag) ptag.hidden = state.open || !S.name;
     if (state.open) render();
   }
 

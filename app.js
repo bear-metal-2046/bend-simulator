@@ -7,7 +7,7 @@ import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
 import { initBendcutTab } from './bendcuttab.js?v=7';
-import { initHomeView, renderIsoThumb } from './hometab.js?v=7';
+import { initHomeView, renderIsoThumb } from './hometab.js?v=8';
 import { renderInventory, applyLibrary } from './inventory.js';
 
 const SM = window.SM, $ = id => document.getElementById(id);
@@ -501,6 +501,26 @@ function clonePlan(planData) {
 function updateHomeBtn() {
   const b = $('homeBtn');
   if (b) b.textContent = S.batch.length ? `Parts (${S.batch.length})` : 'Parts';
+}
+function clearActivePart() {
+  S.model = null; S.plan = null; S.steps = []; S.name = ''; S.mesh0 = null;
+  S.activeBatchId = null; S.playing = false; S.u = 0; S.tt = 0; S.stepIdx = 0;
+  S.hitV = null; S._transCache = new Map(); S._brakePoseKey = ''; toolsKey = '';
+  if (S.mesh) { scene.remove(S.mesh); if (S.geo) S.geo.dispose(); S.mesh = null; S.geo = null; }
+  while (toolsGroup.children.length) { const o = toolsGroup.children.pop(); o.geometry && o.geometry.dispose(); }
+  if ($('ptagName')) $('ptagName').textContent = '';
+  if ($('ptag')) { $('ptag').hidden = true; $('ptag').title = ''; }
+  if ($('readout')) $('readout').innerHTML = '';
+  if ($('barLab')) $('barLab').textContent = '';
+  if ($('tlSegs')) $('tlSegs').innerHTML = '';
+  if ($('tlHead')) $('tlHead').style.left = '0%';
+  if ($('gAlert')) $('gAlert').hidden = true;
+  if ($('sAlert')) $('sAlert').hidden = true;
+  if ($('cAlert')) $('cAlert').hidden = true;
+  if ($('paneSteps')) $('paneSteps').innerHTML = '<p class="hint">Open a STEP file (or select one from Parts) to start.</p>';
+  if (drawingTab) drawingTab.invalidate();
+  if (bendcutTab) bendcutTab.invalidate();
+  S.dirty = true;
 }
 function computeFoldedDims(mesh, model) {
   const pos = mesh.pos;
@@ -1783,14 +1803,15 @@ homeView = initHomeView({
   onQueueFiles: (files, opts) => { if (S.occt) queueStepFiles(files, opts); },
   onLoadSamples: () => { if (S.occt) loadSampleBatch(); },
   onRemovePart: (id) => {
+    const wasActive = S.activeBatchId === id;
     S.batch = S.batch.filter(x => x.id !== id);
-    if (S.activeBatchId === id) S.activeBatchId = null;
+    if (wasActive || !S.batch.length) clearActivePart();
     updateHomeBtn();
     homeView.render();
   },
   onClearAll: () => {
     S.batch = [];
-    S.activeBatchId = null;
+    clearActivePart();
     updateHomeBtn();
     homeView.render();
   },
