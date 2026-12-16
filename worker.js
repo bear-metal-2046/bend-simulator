@@ -2,11 +2,7 @@
 /* global importScripts, occtimportjs, SM */
 'use strict';
 
-<<<<<<< Updated upstream
-importScripts('./occt-import-js.js', './engine.js?v=6');
-=======
 importScripts('./occt-import-js.js', './engine.js?v=14');
->>>>>>> Stashed changes
 
 let occtPromise = null;
 let cachedModel = null;
@@ -125,12 +121,6 @@ self.onmessage = async (ev) => {
         self.postMessage({ type: 'error', id, error: model.error || 'Could not unfold STEP.' });
         return;
       }
-<<<<<<< Updated upstream
-      if (cfg && msg.savedBendToolsRec && msg.savedBendToolsRec.n === model.groups.length && msg.savedBendToolsRec.tools) {
-        cfg.bendTools = msg.savedBendToolsRec.tools;
-      }
-=======
->>>>>>> Stashed changes
       model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(msg.name || '').trim());
       const mat = SM.matchMaterial(cfg, model.t, model);
       SM.buildKinematics(model, mat.k);
@@ -138,12 +128,6 @@ self.onmessage = async (ev) => {
       cachedPartKey = msg.partKey || msg.name;
 
       const so = msg.fixedOrder ? { order: msg.fixedOrder, src: msg.orderSrc || null } : resolveSavedOrder(model.groups.length, msg.savedOrderRec);
-<<<<<<< Updated upstream
-      if (!so.order && msg.savedBendToolsRec && msg.savedBendToolsRec.n === model.groups.length && Array.isArray(msg.savedBendToolsRec.order) && msg.savedBendToolsRec.order.length === model.groups.length) {
-        so.order = msg.savedBendToolsRec.order;
-      }
-=======
->>>>>>> Stashed changes
       const posCopy = mesh.pos.slice();
       const norCopy = mesh.nor.slice();
       const idxCopy = mesh.idx.slice();
@@ -225,12 +209,6 @@ self.onmessage = async (ev) => {
       const mat = SM.matchMaterial(cfg, model.t, model);
       SM.buildKinematics(model, mat.k);
       const so = msg.fixedOrder ? { order: msg.fixedOrder, src: msg.orderSrc || null } : resolveSavedOrder(model.groups.length, msg.savedOrderRec);
-<<<<<<< Updated upstream
-      if (!so.order && msg.savedBendToolsRec && msg.savedBendToolsRec.n === model.groups.length && Array.isArray(msg.savedBendToolsRec.order) && msg.savedBendToolsRec.order.length === model.groups.length) {
-        so.order = msg.savedBendToolsRec.order;
-      }
-=======
->>>>>>> Stashed changes
       const plan = SM.planSequence(
         model,
         cfg,

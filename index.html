@@ -109,17 +109,12 @@ select.btn { padding-right: 6px; max-width: 100%; }
 .step[aria-current="false"] .step-ovr { display: none; }
 .step-ovr-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
 .step-ovr-row label { font: 600 10.5px/1 var(--f-display); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); min-width: 74px; }
-<<<<<<< Updated upstream
-.step-ovr .mini-btn { appearance: none; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); padding: 3px 8px; font: 500 11.5px var(--f-mono); cursor: pointer; }
-.step-ovr .mini-btn:disabled { opacity: .4; cursor: not-allowed; }
-=======
 .step-ovr-row select { flex: 1 1 120px; min-width: 0; padding: 4px 6px; font: 500 12px var(--f-mono); background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 5px; }
 .step-ovr .mini-seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; background: var(--bg); }
 .step-ovr .mini-seg button, .step-ovr .mini-btn { appearance: none; border: 0; background: transparent; color: var(--ink); padding: 3px 8px; font: 500 11.5px var(--f-mono); cursor: pointer; }
 .step-ovr .mini-btn { border: 1px solid var(--line); border-radius: 5px; background: var(--bg); }
 .step-ovr .mini-seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
 .step-ovr .mini-seg button:disabled, .step-ovr .mini-btn:disabled { opacity: .4; cursor: not-allowed; }
->>>>>>> Stashed changes
 .step-ovr-val { font: 500 12px var(--f-mono); min-width: 56px; text-align: center; }
 
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--line); }
@@ -275,63 +270,6 @@ td:first-child, th:first-child { padding-left: 0; }
 .brand .ver { font: 600 9.5px/1 var(--f-body); letter-spacing: .03em; color: #c9c9bf; margin-left: 5px; vertical-align: super; text-transform: none; }
 .top { min-width: 0; }
 .top > .btn, .top > select.btn { flex: none; white-space: nowrap; }
-<<<<<<< Updated upstream
-#homeBtn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-.main[hidden], .home[hidden] { display: none; }
-
-/* Home / multi-part workspace */
-.home { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 10px; }
-.home-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
-.home-bar-l, .home-bar-r { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.home-bar h2 { margin: 0 6px 0 0; font: 700 20px/1 var(--f-display); letter-spacing: .04em; text-transform: uppercase; }
-.home-search { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); min-width: 170px; font-size: 13px; }
-.home-grid { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 12px; align-items: start; }
-.home-list { min-height: 0; max-height: 100%; overflow: auto; display: grid; gap: 10px; padding-right: 2px; }
-.home-drop { border: 1.5px dashed var(--line); border-radius: 8px; background: color-mix(in srgb, var(--panel) 70%, transparent); padding: 10px 14px; font-size: 13px; color: var(--muted); text-align: center; }
-.home-side { display: grid; gap: 10px; position: sticky; top: 0; }
-.home-box { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
-.home-box h3 { margin: 0 0 8px; font: 600 14px var(--f-display); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
-.hkv { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; margin: 0; font-size: 13px; }
-.hkv dt { color: var(--muted); } .hkv dd { margin: 0; font: 600 13px var(--f-mono); text-align: right; }
-.home-thicks { display: grid; gap: 4px; font-size: 13px; }
-.home-thicks > div { display: flex; justify-content: space-between; font-family: var(--f-mono); }
-.home-acts { display: grid; gap: 7px; }
-.home-acts .btn { width: 100%; text-align: center; }
-
-.part-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.04); }
-.part-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.part-card-head { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 10px 14px; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); }
-.part-title-wrap { min-width: 0; }
-.part-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.part-title-row h3 { margin: 0; font: 600 16px/1.2 var(--f-body); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-.part-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
-.part-stat, .part-qty { display: grid; gap: 1px; font-size: 12px; }
-.part-stat b, .part-qty b { font: 600 10.5px/1.1 var(--f-display); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
-.part-stat span { font: 500 12.5px var(--f-mono); white-space: nowrap; }
-.part-qty input { width: 64px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: 500 13px var(--f-mono); text-align: right; }
-.part-rm { padding: 4px 9px; font-size: 16px; line-height: 1; color: var(--muted); }
-.part-card-body { display: grid; grid-template-columns: 140px minmax(0, 1fr) 128px; gap: 12px; padding: 12px 14px; align-items: center; }
-.part-thumb { width: 140px; height: 102px; border: 1px solid var(--line-soft); border-radius: 8px; overflow: hidden; background: #f6f7f9; display: grid; place-items: center; }
-.part-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
-.part-thumb-empty { font: 500 12px var(--f-mono); color: #666; }
-.part-svc { border: 1px solid var(--line-soft); border-radius: 8px; padding: 8px 12px; background: color-mix(in srgb, var(--bg) 55%, var(--panel)); min-width: 0; }
-.part-svc-title { font: 600 10.5px/1 var(--f-display); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
-.svc-grid { display: grid; gap: 5px; font-size: 13px; }
-.svc-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.svc-dot { width: 10px; height: 10px; border-radius: 99px; flex: none; background: var(--muted); }
-.svc-dot.good { background: var(--good); } .svc-dot.bad { background: var(--bad); }
-.svc-cnt { font: 600 11.5px var(--f-mono); padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); }
-.svc-sub { margin-left: auto; font: 500 12px var(--f-mono); color: var(--muted); }
-.svc-meta { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; border-top: 1px solid var(--line-soft); padding-top: 4px; margin-top: 2px; }
-.part-prog { display: grid; gap: 6px; padding: 6px 0; }
-.part-prog-txt { font: 500 12px var(--f-mono); color: var(--muted); }
-.part-prog progress { width: 100%; height: 8px; accent-color: var(--accent); }
-.part-err { font-size: 12.5px; color: var(--bad); }
-.part-acts { display: grid; gap: 6px; }
-.part-acts .btn { width: 100%; padding: 6px 10px; font-size: 13px; }
-@media (max-width: 980px) { .home-grid { grid-template-columns: 1fr; } .home-list { max-height: none; } }
-@media (max-width: 680px) { .part-card-head { grid-template-columns: minmax(0, 1fr) auto; } .part-card-body { grid-template-columns: 1fr; } .part-thumb { width: 100%; height: 140px; } .part-acts { grid-template-columns: repeat(3, 1fr); } }
-=======
 
 /* Parts Workspace (Home view) */
 .app { position: relative; }
@@ -392,24 +330,16 @@ td:first-child, th:first-child { padding-left: 0; }
 .part-acts { display: flex; flex-direction: column; gap: 6px; }
 @media (max-width: 960px) { .home-grid { grid-template-columns: 1fr; } .part-card-body { grid-template-columns: 112px minmax(0, 1fr); } .part-acts { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; } }
 @media (max-width: 900px) { .home { height: auto; min-height: 60vh; } }
->>>>>>> Stashed changes
 </style>
 
 <div class="app">
   <header class="top">
     <div class="brandwrap">
       <div class="logo"><img src="logo.png" alt="Bear Metal 2046 bear head logo" width="56" height="60"></div>
-<<<<<<< Updated upstream
-      <div class="brand">2046 Bend Simulator<sup class="ver" title="Release V1.0">V1.0</sup></div>
-      <div class="ptag" id="ptag" hidden><span id="ptagName"></span></div>
-    </div>
-    <button type="button" class="btn" id="homeBtn" aria-pressed="false" title="Open the multi-part home workspace">Parts</button>
-=======
       <div class="brand">2046 Bend Simulator<sup class="ver" title="Release V1.1.1">V1.1.1</sup></div>
       <div class="ptag" id="ptag" hidden><span id="ptagName"></span></div>
     </div>
     <button type="button" class="btn" id="homeBtn" title="Multi-part Parts Workspace">Parts</button>
->>>>>>> Stashed changes
     <label class="file btn primary" for="fileIn" style="cursor:pointer">Open STEP file</label>
     <input id="fileIn" type="file" accept=".step,.stp,.STEP,.STP" multiple hidden>
     <select id="sampleSel" class="btn" aria-label="Sample parts"><option value="">Sample parts</option></select>
@@ -417,11 +347,7 @@ td:first-child, th:first-child { padding-left: 0; }
     <button type="button" class="btn" id="themeBtn" title="Switch light / dark theme">Theme</button>
   </header>
 
-<<<<<<< Updated upstream
-  <section class="home" id="homeView" hidden aria-label="Parts workspace"></section>
-=======
   <section class="home" id="homeView" aria-label="Parts workspace" hidden></section>
->>>>>>> Stashed changes
 
   <div class="main">
     <section class="stage" aria-label="3D view">
@@ -447,11 +373,7 @@ td:first-child, th:first-child { padding-left: 0; }
           <div class="galert bad" id="cAlert" role="status" hidden></div>
         </div>
         <div class="readout" id="readout"></div>
-<<<<<<< Updated upstream
-        <div class="drop" id="drop">Drop your STEP file to open it</div>
-=======
         <div class="drop" id="drop">Drop your STEP file(s) to open</div>
->>>>>>> Stashed changes
         <div class="loading" id="loading">
           <div class="loading-card">
             <span id="loadingText">Loading CAD kernel&#x2026;</span>
@@ -495,15 +417,6 @@ td:first-child, th:first-child { padding-left: 0; }
   </div>
 </div>
 
-<<<<<<< Updated upstream
-<script src="engine.js?v=7"></script>
-<script src="drawing.js?v=7"></script>
-<script src="bendcut.js?v=7"></script>
-<script src="punchholder.js?v=7"></script>
-<script src="occt-import-js.js"></script>
-<script type="importmap">{"imports":{"three":"./three.module.js"}}</script>
-<script type="module" src="app.js?v=9"></script>
-=======
 <script src="engine.js?v=14"></script>
 <script src="drawing.js?v=14"></script>
 <script src="bendcut.js?v=14"></script>
@@ -511,4 +424,3 @@ td:first-child, th:first-child { padding-left: 0; }
 <script src="occt-import-js.js"></script>
 <script type="importmap">{"imports":{"three":"./three.module.js"}}</script>
 <script type="module" src="app.js?v=14"></script>
->>>>>>> Stashed changes

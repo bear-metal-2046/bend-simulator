@@ -5,17 +5,10 @@ import { RenderPass } from './addons/postprocessing/RenderPass.js';
 import { GTAOPass } from './addons/postprocessing/GTAOPass.js';
 import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
-<<<<<<< Updated upstream
-import { initDrawingTab } from './drawtab.js';
-import { initBendcutTab } from './bendcuttab.js?v=7';
-import { initHomeView, renderIsoThumb } from './hometab.js?v=8';
-import { renderInventory, applyLibrary } from './inventory.js';
-=======
 import { initDrawingTab } from './drawtab.js?v=14';
 import { initBendcutTab } from './bendcuttab.js?v=14';
 import { initHomeView, renderIsoThumb } from './hometab.js?v=14';
 import { renderInventory, applyLibrary } from './inventory.js?v=14';
->>>>>>> Stashed changes
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -45,10 +38,6 @@ function mergeCfg(base, saved) {
 function loadCfg() { let s = null; try { s = JSON.parse(localStorage.getItem('titanBendCfg') || 'null'); } catch (e) {} const c = mergeCfg(SM.defaultConfig(), s), d = SM.defaultConfig().machine; if (c.machine.fingerWidth < 30 || c.machine.fingerHeight > 11) { c.machine.fingerWidth = d.fingerWidth; c.machine.fingerHeight = d.fingerHeight; } return c; }
 function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S.cfg)); } catch (e) {} }
 
-<<<<<<< Updated upstream
-let drawingTab = null, bendcutTab = null, homeView = null;
-const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, u: 0, p: 0, phase: 'approach', transU: 1, transStage: null, speed: 1, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null, batch: [], activeBatchId: null };
-=======
 let drawingTab = null;
 let bendcutTab = null;
 let homeView = null;
@@ -58,7 +47,6 @@ const S = {
   phase: 'bend', transU: 1, transStage: null, stepIdx: 0, playing: false, cam: '3d',
   name: '', geo: null, mesh: null, edgeDist: {}, batch: [], activeBatchId: null,
 };
->>>>>>> Stashed changes
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -128,34 +116,12 @@ function readTheme() {
   grid.material.color.set(dark ? 0x3a4852 : 0xb7c1c8);
   $('legend').innerHTML = `<span><i style="background:#${C.base.getHexString()}"></i>Base (fixed)</span><span><i style="background:#${C.flat.getHexString()}"></i>Flange</span><span><i style="background:#${C.accent.getHexString()}"></i>Active bend</span><span><i style="background:#${C.aSide.getHexString()}"></i>A side</span>`;
 }
-<<<<<<< Updated upstream
-{
-=======
 function initThemeBtn() {
->>>>>>> Stashed changes
   try {
     const saved = localStorage.getItem('bmTheme');
     if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
   } catch (e) {}
   const btn = $('themeBtn');
-<<<<<<< Updated upstream
-  if (btn) {
-    const sync = () => {
-      const cur = document.documentElement.dataset.theme || 'auto';
-      btn.textContent = cur === 'dark' ? 'Dark' : cur === 'light' ? 'Light' : 'Auto';
-      btn.setAttribute('aria-label', 'Theme: ' + btn.textContent + ' (click to switch)');
-    };
-    sync();
-    btn.addEventListener('click', () => {
-      const cur = document.documentElement.dataset.theme || 'auto';
-      const next = cur === 'auto' ? 'dark' : cur === 'dark' ? 'light' : 'auto';
-      if (next === 'auto') delete document.documentElement.dataset.theme;
-      else document.documentElement.dataset.theme = next;
-      try { localStorage.setItem('bmTheme', next); } catch (e) {}
-      sync();
-    });
-  }
-=======
   if (!btn) return;
   const sync = () => {
     const cur = document.documentElement.dataset.theme || 'auto';
@@ -171,7 +137,6 @@ function initThemeBtn() {
     try { localStorage.setItem('bmTheme', next); } catch (e) {}
     sync();
   });
->>>>>>> Stashed changes
 }
 function resize() {
   const w = vp.clientWidth, h = Math.max(vp.clientHeight, 200);
@@ -193,11 +158,7 @@ const EvalPool = (() => {
     try {
       const nW = maxW();
       pool = Array.from({ length: nW }, () => {
-<<<<<<< Updated upstream
-        const w = new Worker('./eval-worker.js?v=6');
-=======
         const w = new Worker('./eval-worker.js?v=14');
->>>>>>> Stashed changes
         const pending = new Map();
         w.onmessage = (ev) => {
           const msg = ev.data || {}, j = pending.get(msg.id);
@@ -321,11 +282,7 @@ const SimWorker = (() => {
   const pending = new Map();
   function ensure() {
     if (w) return w;
-<<<<<<< Updated upstream
-    w = new Worker('./worker.js?v=6');
-=======
     w = new Worker('./worker.js?v=14');
->>>>>>> Stashed changes
     w.onmessage = (ev) => {
       const msg = ev.data || {};
       const job = pending.get(msg.id);
@@ -364,20 +321,6 @@ const SimWorker = (() => {
       const res = await call(Object.assign({ type: 'openStep', allowParallel: usePar }, payload), transfer, onProgress);
       if (res.type === 'needParallelBeam') {
         if (onProgress) onProgress(45, 'Planning bends across parallel workers…');
-<<<<<<< Updated upstream
-        const cfgPlan = Object.assign({}, payload.cfg);
-        const btRec = payload.savedBendToolsRec;
-        if (btRec && btRec.n === res.nGroups && btRec.tools) cfgPlan.bendTools = btRec.tools;
-        let plan = await EvalPool.runParallelBeam(res.mesh, payload.name, payload.partKey, cfgPlan, res.fixedOrder, onProgress);
-        const used = [...new Set((plan.steps || []).map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
-        const mInfo = SM.analyze(res.mesh, cfgPlan);
-        const heavy = (mInfo.groups || []).some(g => (g.r || 0) >= 2.5) || SM.isFieldRadius(mInfo);
-        const gooseTry = (!cfgPlan.forcePunch && plan.feasible && heavy && used.length >= 2)
-          ? used.filter(pid => { const p = cfgPlan.punches.find(q => q.id === pid); return p && p.throat; })
-          : [];
-        const needPlanned = !plan.feasible && !cfgPlan.usePlanned && cfgPlan.plannedSegments && cfgPlan.plannedSegments.length > 0;
-        plan = await EvalPool.runExtrasParallel(plan, { gooseTry, needPlanned, fixedOrder: res.fixedOrder }, res.mesh, payload.name, payload.partKey, cfgPlan);
-=======
         let plan = await EvalPool.runParallelBeam(res.mesh, payload.name, payload.partKey, payload.cfg, res.fixedOrder, onProgress);
         const used = [...new Set((plan.steps || []).map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
         const mInfo = SM.analyze(res.mesh, payload.cfg);
@@ -387,20 +330,11 @@ const SimWorker = (() => {
           : [];
         const needPlanned = !plan.feasible && !payload.cfg.usePlanned && payload.cfg.plannedSegments && payload.cfg.plannedSegments.length > 0;
         plan = await EvalPool.runExtrasParallel(plan, { gooseTry, needPlanned, fixedOrder: res.fixedOrder }, res.mesh, payload.name, payload.partKey, payload.cfg);
->>>>>>> Stashed changes
         plan.orderSrc = res.orderSrc || null;
         return { mesh: res.mesh, plan };
       }
       if (res.parallelExtras && usePar) {
-<<<<<<< Updated upstream
-        const cfgEx = Object.assign({}, payload.cfg);
-        const mInfo = SM.analyze(res.mesh, cfgEx);
-        const btRec = payload.savedBendToolsRec;
-        if (btRec && btRec.n === mInfo.groups.length && btRec.tools) cfgEx.bendTools = btRec.tools;
-        res.plan = await EvalPool.runExtrasParallel(res.plan, res.parallelExtras, res.mesh, payload.name, payload.partKey, cfgEx);
-=======
         res.plan = await EvalPool.runExtrasParallel(res.plan, res.parallelExtras, res.mesh, payload.name, payload.partKey, payload.cfg);
->>>>>>> Stashed changes
       }
       return res;
     },
@@ -415,19 +349,13 @@ const SimWorker = (() => {
       plan.orderSrc = so.src || null;
       return { plan };
     },
-<<<<<<< Updated upstream
-=======
     isCurrent(id) { return id === activeId; },
     currentSeq() { return seq; },
->>>>>>> Stashed changes
   };
 })();
 
 let openSeq = 0;
-<<<<<<< Updated upstream
-=======
 
->>>>>>> Stashed changes
 async function initKernel() {
   if (SimWorker.available) {
     try {
@@ -435,16 +363,10 @@ async function initKernel() {
       S.occt = { worker: true };
       $('loading').hidden = true;
       return;
-<<<<<<< Updated upstream
-    } catch (e) {}
-  }
-  S.occt = await window.occtimportjs({ locateFile: n => './' + n });
-=======
     } catch (e) { /* fall back to main-thread OCCT */ }
   }
   S.occtMain = await window.occtimportjs({ locateFile: n => './' + n });
   S.occt = S.occtMain;
->>>>>>> Stashed changes
   $('loading').hidden = true;
 }
 async function ensureMainOcct() {
@@ -470,51 +392,21 @@ function savedOrderRec(name) {
   const pk = partKey(name);
   return { own: readOrders()[pk] || null, proven: PROVEN_ORDERS[pk] || null };
 }
-<<<<<<< Updated upstream
-async function openBuffer(u8, name, remember) {
-=======
 async function openBuffer(u8, name, remember, opts = {}) {
->>>>>>> Stashed changes
   const mySeq = ++openSeq;
   try {
     S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
     const cfgSend = Object.assign({}, S.cfg, { stepOverrides: readPartOverrides(name) });
-<<<<<<< Updated upstream
-    if (S.occt && S.occt.worker) {
-      setStatus('Loading ' + name + '\u2026', 5);
-      const bufCopy = u8.slice().buffer;
-      const btRec = readTools()[partKey(name)] || null;
-      const res = await SimWorker.openStep(
-        { buffer: bufCopy, name, partKey: partKey(name), cfg: cfgSend, savedOrderRec: savedOrderRec(name), savedBendToolsRec: btRec },
-=======
     let mesh, plan;
     if (S.occt && S.occt.worker) {
       setStatus('Loading ' + name + '\u2026', 5);
       const bufCopy = u8.slice().buffer;
       const res = await SimWorker.openStep(
         { buffer: bufCopy, name, partKey: partKey(name), cfg: cfgSend, savedOrderRec: savedOrderRec(name) },
->>>>>>> Stashed changes
         [bufCopy],
         (pct, text) => { if (mySeq === openSeq) setStatus(text || ('Planning ' + name + '\u2026'), pct); }
       );
       if (mySeq !== openSeq) return;
-<<<<<<< Updated upstream
-      const ok = loadMesh(res.mesh, name, res.plan);
-      if (ok) {
-        upsertSingleActiveBatch(res.mesh, name, res.plan, u8);
-        if (remember) Recent.add(name, u8);
-      }
-      return;
-    }
-    setStatus('Reading ' + name + ' and planning bends\u2026', null);
-    await new Promise(r => setTimeout(r, 30));
-    if (mySeq !== openSeq) return;
-    const mesh = parseStep(u8);
-    const ok = loadMesh(mesh, name, null);
-    if (ok) {
-      upsertSingleActiveBatch(mesh, name, S.plan, u8);
-      if (remember) Recent.add(name, u8);
-=======
       mesh = res.mesh; plan = res.plan;
     } else {
       setStatus('Reading ' + name + ' and planning bends\u2026', null);
@@ -527,7 +419,6 @@ async function openBuffer(u8, name, remember, opts = {}) {
     if (ok) {
       if (remember) Recent.add(name, u8);
       upsertSingleActiveBatch(u8, name);
->>>>>>> Stashed changes
     }
   } catch (e) {
     if (mySeq === openSeq) showError(e.message || String(e));
@@ -565,11 +456,7 @@ function setStatus(t, pct) {
   else $('loading').textContent = t;
   const lp = $('loadingProg');
   if (lp) {
-<<<<<<< Updated upstream
-    if (pct == null) { lp.hidden = true; }
-=======
     if (pct == null) lp.hidden = true;
->>>>>>> Stashed changes
     else { lp.hidden = false; lp.value = clamp(pct, 0, 100); }
   }
 }
@@ -580,19 +467,10 @@ function showError(msg) {
 }
 
 /* ---------------- model ---------------- */
-<<<<<<< Updated upstream
-function loadMesh(mesh, name, precomputedPlan, batchId) {
-=======
 function loadMesh(mesh, name, precomputedPlan, opts = {}) {
->>>>>>> Stashed changes
   const model = SM.analyze(mesh, S.cfg);
   if (!model.ok) { if (!opts.silent) showError(model.error); return false; }
   S.name = name; S.model = model; S.mesh0 = mesh;
-<<<<<<< Updated upstream
-  if (batchId) S.activeBatchId = batchId;
-  { const nm = String(name || '').replace(/\.(stp|step)$/i, ''); $('ptagName').textContent = nm; $('ptag').title = String(name || ''); $('ptag').hidden = !nm; }
-  // FIRST field elements (GE-xxxxx files): 0.125" sheet with a 0.125" radius, made with the heavy duty punch and the 88 deg gooseneck
-=======
   if (opts.activeBatchId !== undefined) S.activeBatchId = opts.activeBatchId;
   {
     const nm = String(name || '').replace(/\.(stp|step)$/i, '');
@@ -600,18 +478,13 @@ function loadMesh(mesh, name, precomputedPlan, opts = {}) {
     $('ptag').title = String(name || '');
     $('ptag').hidden = !nm || (homeView && homeView.isOpen());
   }
->>>>>>> Stashed changes
   model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(name || '').trim());
   buildGeometry();
   if (precomputedPlan) {
     S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
     const mat = SM.matchMaterial(S.cfg, model.t, model);
     SM.buildKinematics(model, mat.k);
-<<<<<<< Updated upstream
-    applyPlanResult(clonePlan(precomputedPlan), true);
-=======
     applyPlanResult(precomputedPlan, true);
->>>>>>> Stashed changes
     $('loading').hidden = true;
   } else {
     recompute(true);
@@ -620,270 +493,6 @@ function loadMesh(mesh, name, precomputedPlan, opts = {}) {
   return true;
 }
 
-<<<<<<< Updated upstream
-/* ---------------- multi-part batch workspace ---------------- */
-let batchSeq = 0, batchBusy = false;
-function clonePlan(planData) {
-  return Object.assign({}, planData, {
-    steps: (planData.steps || []).map(st => Object.assign({}, st, {
-      formedBefore: new Set(st.formedBefore || []),
-    })),
-  });
-}
-function updateHomeBtn() {
-  const b = $('homeBtn');
-  if (b) b.textContent = S.batch.length ? `Parts (${S.batch.length})` : 'Parts';
-}
-function clearActivePart() {
-  S.model = null; S.plan = null; S.steps = []; S.name = ''; S.mesh0 = null;
-  S.activeBatchId = null; S.playing = false; S.u = 0; S.tt = 0; S.stepIdx = 0;
-  S.hitV = null; S._transCache = new Map(); S._brakePoseKey = ''; toolsKey = '';
-  if (S.mesh) { scene.remove(S.mesh); if (S.geo) S.geo.dispose(); S.mesh = null; S.geo = null; }
-  while (toolsGroup.children.length) { const o = toolsGroup.children.pop(); o.geometry && o.geometry.dispose(); }
-  if ($('ptagName')) $('ptagName').textContent = '';
-  if ($('ptag')) { $('ptag').hidden = true; $('ptag').title = ''; }
-  if ($('readout')) $('readout').innerHTML = '';
-  if ($('barLab')) $('barLab').textContent = '';
-  if ($('tlSegs')) $('tlSegs').innerHTML = '';
-  if ($('tlHead')) $('tlHead').style.left = '0%';
-  if ($('gAlert')) $('gAlert').hidden = true;
-  if ($('sAlert')) $('sAlert').hidden = true;
-  if ($('cAlert')) $('cAlert').hidden = true;
-  if ($('paneSteps')) $('paneSteps').innerHTML = '<p class="hint">Open a STEP file (or select one from Parts) to start.</p>';
-  if (drawingTab) drawingTab.invalidate();
-  if (bendcutTab) bendcutTab.invalidate();
-  S.dirty = true;
-}
-function computeFoldedDims(mesh, model) {
-  const pos = mesh.pos;
-  if (!pos || !pos.length) return null;
-  const up = new THREE.Vector3(...(model.up || [0, 0, 1])).normalize();
-  const q = new THREE.Quaternion().setFromUnitVectors(up, new THREE.Vector3(0, 0, 1));
-  const box = new THREE.Box3(), v = new THREE.Vector3();
-  for (let i = 0; i < pos.length; i += 3) {
-    v.set(pos[i], pos[i + 1], pos[i + 2]).applyQuaternion(q);
-    box.expandByPoint(v);
-  }
-  const sz = box.getSize(new THREE.Vector3());
-  return [sz.x, sz.y, sz.z];
-}
-function syncBatchItem(item, mesh, model, plan) {
-  const flat = SM.flatInfo(model);
-  const steps = plan.steps || [];
-  const punches = [...new Set(steps.map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.name).filter(Boolean))];
-  const dies = [...new Set(steps.map(st => st.eval && st.eval.die && st.eval.die.name).filter(Boolean))];
-  item.status = 'done';
-  item.progress = 100;
-  item.progressText = '';
-  item.error = null;
-  item.stale = false;
-  item.mesh = mesh;
-  item.model = model;
-  item.plan = clonePlan(plan);
-  item.dims = computeFoldedDims(mesh, model);
-  item.flatSize = flat ? [flat.width, flat.height] : null;
-  item.thicknessMm = model.t;
-  item.bendsCount = model.groups ? model.groups.length : steps.length;
-  item.blockedCount = steps.filter(st => !(st.eval && st.eval.ok)).length;
-  item.hasGaugeRetract = steps.some(st => !!st.gauge);
-  item.toolChanges = plan.toolChanges || 0;
-  item.punchesUsed = punches.map(n => n.replace(/\s+Punch\b/i, ''));
-  item.diesUsed = dies.map(n => n.replace(/^Acute Die /, 'Acute ').replace(/\s+Die\b/i, ''));
-  item.needsFallbackPunch = steps.some(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.fallback);
-  if (!item.thumbUrl) item.thumbUrl = renderIsoThumb(THREE, mesh, model);
-}
-function upsertSingleActiveBatch(mesh, name, plan, u8) {
-  let item = S.batch.find(x => x.name === name);
-  if (!item) {
-    item = { id: 'p_' + (++batchSeq), name, addedAt: Date.now(), u8: u8 ? u8.slice() : null, qty: 1, thumbUrl: null };
-    S.batch.unshift(item);
-  } else if (u8) {
-    item.u8 = u8.slice();
-  }
-  const model = SM.analyze(mesh, S.cfg);
-  if (model.ok) {
-    model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(name || '').trim());
-    SM.buildKinematics(model, SM.matchMaterial(S.cfg, model.t, model).k);
-    syncBatchItem(item, mesh, model, plan);
-  }
-  S.activeBatchId = item.id;
-  updateHomeBtn();
-  if (homeView) homeView.render();
-  return item;
-}
-function markOtherBatchStale() {
-  for (const item of S.batch) {
-    if (item.id !== S.activeBatchId && item.plan) item.stale = true;
-  }
-  if (homeView) homeView.render();
-}
-async function processOneBatchItem(item) {
-  item.status = 'processing';
-  item.progress = 5;
-  item.progressText = 'Parsing STEP geometry\u2026';
-  item.error = null;
-  if (homeView) homeView.render();
-
-  try {
-    const cfgSend = Object.assign({}, S.cfg, { stepOverrides: readPartOverrides(item.name) });
-    if (cfgSend.punches) cfgSend.punches.forEach(p => { p.reliefBack = cfgSend.gooseRelief === 'back'; });
-
-    let mesh = item.mesh, plan = null;
-    if (S.occt && S.occt.worker && !mesh) {
-      const bufCopy = item.u8.slice().buffer;
-      const btRec = readTools()[partKey(item.name)] || null;
-      const res = await SimWorker.openStep(
-        { buffer: bufCopy, name: item.name, partKey: partKey(item.name), cfg: cfgSend, savedOrderRec: savedOrderRec(item.name), savedBendToolsRec: btRec },
-        [bufCopy],
-        (pct, text) => {
-          item.progress = pct != null ? pct : item.progress;
-          item.progressText = text || item.progressText;
-          if (homeView && homeView.updateProgress) homeView.updateProgress(item);
-        }
-      );
-      mesh = res.mesh;
-      plan = res.plan;
-    } else if (S.occt && S.occt.worker && mesh) {
-      const modelTmp = SM.analyze(mesh, cfgSend);
-      if (!modelTmp.ok) throw new Error(modelTmp.error || 'Could not analyze STEP.');
-      modelTmp.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
-      SM.buildKinematics(modelTmp, SM.matchMaterial(cfgSend, modelTmp.t, modelTmp).k);
-      const btRec = readTools()[partKey(item.name)] || null;
-      if (btRec && btRec.n === modelTmp.groups.length && btRec.tools) cfgSend.bendTools = btRec.tools;
-      const ordRec = savedOrderRec(item.name);
-      const so = (ordRec.own && ordRec.own.n === modelTmp.groups.length) ? (ordRec.own.off ? null : ordRec.own.order)
-        : (ordRec.proven && ordRec.proven.n === modelTmp.groups.length ? ordRec.proven.order : null);
-      const res = (modelTmp.groups.length > 7 && !so && EvalPool.canUse())
-        ? await SimWorker.replanParallel(mesh, item.name, partKey(item.name), cfgSend, ordRec, modelTmp.groups.length, (pct, text) => {
-            item.progress = pct != null ? pct : item.progress;
-            item.progressText = text || item.progressText;
-            if (homeView && homeView.updateProgress) homeView.updateProgress(item);
-          })
-        : await SimWorker.replan(
-            { name: item.name, partKey: partKey(item.name), mesh, cfg: cfgSend, savedOrderRec: ordRec, fixedOrder: so },
-            (pct, text) => {
-              item.progress = pct != null ? pct : item.progress;
-              item.progressText = text || item.progressText;
-              if (homeView && homeView.updateProgress) homeView.updateProgress(item);
-            }
-          );
-      plan = res.plan;
-    } else {
-      await new Promise(r => setTimeout(r, 20));
-      if (!mesh) mesh = parseStep(item.u8);
-      const modelTmp = SM.analyze(mesh, cfgSend);
-      if (!modelTmp.ok) throw new Error(modelTmp.error || 'Could not unfold STEP.');
-      modelTmp.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
-      SM.buildKinematics(modelTmp, SM.matchMaterial(cfgSend, modelTmp.t, modelTmp).k);
-      const btRec = readTools()[partKey(item.name)] || null;
-      if (btRec && btRec.n === modelTmp.groups.length && btRec.tools) cfgSend.bendTools = btRec.tools;
-      plan = SM.planSequence(modelTmp, cfgSend, null, null);
-    }
-
-    const model = SM.analyze(mesh, cfgSend);
-    if (!model.ok) throw new Error(model.error || 'Could not analyze STEP.');
-    model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
-    SM.buildKinematics(model, SM.matchMaterial(cfgSend, model.t, model).k);
-    syncBatchItem(item, mesh, model, plan);
-    if (item.id === S.activeBatchId && S.name === item.name && (!homeView || !homeView.isOpen())) {
-      loadMesh(item.mesh, item.name, item.plan, item.id);
-    }
-  } catch (err) {
-    item.status = 'error';
-    item.error = err && err.message ? err.message : String(err);
-    item.progress = 0;
-  }
-  if (homeView) homeView.render();
-}
-async function processBatchQueue() {
-  if (batchBusy) return;
-  batchBusy = true;
-  try {
-    while (true) {
-      const next = S.batch.find(x => x.status === 'queued');
-      if (!next) break;
-      await processOneBatchItem(next);
-    }
-  } finally {
-    batchBusy = false;
-  }
-}
-async function queueStepFiles(files, opts) {
-  const valid = (files || []).filter(f => /\.(step|stp)$/i.test(f.name));
-  if (!valid.length) {
-    showError('No STEP files found. Choose .step or .stp exports of folded solid parts.');
-    return;
-  }
-  if (valid.length === 1 && !(opts && opts.stayHome) && (!homeView || !homeView.isOpen())) {
-    const u8 = new Uint8Array(await valid[0].arrayBuffer());
-    openBuffer(u8, valid[0].name, true);
-    return;
-  }
-  if (homeView) homeView.setOpen(true);
-  for (const f of valid) {
-    const u8 = new Uint8Array(await f.arrayBuffer());
-    Recent.add(f.name, u8);
-    const existing = S.batch.find(x => x.name === f.name);
-    if (existing) {
-      existing.u8 = u8;
-      existing.mesh = null;
-      existing.model = null;
-      existing.plan = null;
-      existing.thumbUrl = null;
-      existing.addedAt = Date.now();
-      existing.status = 'queued';
-      existing.progress = 0;
-      existing.progressText = 'Queued';
-    } else {
-      S.batch.push({ id: 'p_' + (++batchSeq), name: f.name, addedAt: Date.now(), u8, qty: 1, status: 'queued', progress: 0, progressText: 'Queued', thumbUrl: null });
-    }
-  }
-  updateHomeBtn();
-  if (homeView) homeView.render();
-  processBatchQueue();
-}
-async function loadSampleBatch() {
-  if (homeView) homeView.setOpen(true);
-  for (const s of SAMPLES) {
-    const nm = s.file.split('/').pop();
-    if (S.batch.some(x => x.name === nm)) continue;
-    try {
-      const r = await fetch(s.file);
-      if (!r.ok) continue;
-      const u8 = new Uint8Array(await r.arrayBuffer());
-      S.batch.push({ id: 'p_' + (++batchSeq), name: nm, addedAt: Date.now(), u8, qty: 1, status: 'queued', progress: 0, progressText: 'Queued', thumbUrl: null });
-    } catch (_) {}
-  }
-  updateHomeBtn();
-  if (homeView) homeView.render();
-  processBatchQueue();
-}
-function openBatchPart(id, targetTab) {
-  const item = S.batch.find(x => x.id === id);
-  if (!item || !item.mesh || !item.plan) return;
-  if (homeView) homeView.setOpen(false);
-  resize();
-  if (item.stale) {
-    S.activeBatchId = item.id;
-    S.name = item.name;
-    S.mesh0 = item.mesh;
-    S.model = SM.analyze(item.mesh, S.cfg);
-    if (S.model.ok) {
-      S.model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(item.name || '').trim());
-      { const nm = String(item.name || '').replace(/\.(stp|step)$/i, ''); $('ptagName').textContent = nm; $('ptag').title = String(item.name || ''); $('ptag').hidden = !nm; }
-      buildGeometry();
-      recompute(true);
-    }
-  } else {
-    loadMesh(item.mesh, item.name, item.plan, item.id);
-  }
-  if (bendcutTab && bendcutTab.setQuantity) bendcutTab.setQuantity(item.qty || 1);
-  if (targetTab) selectTab(targetTab);
-}
-/* Bend order chosen by the shop. PROVEN_ORDERS ships with the site (orders the team has run on the brake);
- * an order set with the arrows on the Steps tab is saved per part name in this browser and wins over both. */
-=======
->>>>>>> Stashed changes
 const PROVEN_ORDERS = { smp_side: { n: 5, order: [1, 2, 3, 4, 0] } };
 const partKey = nm => String(nm || '').replace(/\.(stp|step)$/i, '').trim().toLowerCase().replace(/\s+/g, '_');
 function readAllOverrides() { try { return JSON.parse(localStorage.getItem('titanStepOverrides') || '{}') || {}; } catch (e) { return {}; } }
@@ -902,14 +511,7 @@ function clearPartOverrides() {
   const all = readAllOverrides(); delete all[partKey(S.name)];
   try { localStorage.setItem('titanStepOverrides', JSON.stringify(all)); } catch (e) {}
 }
-<<<<<<< Updated upstream
-function cfgWithOverrides(cfg) {
-  const bt = S.model ? bendTools(S.model.groups.length) : {};
-  return Object.assign({}, cfg || S.cfg, { bendTools: bt, stepOverrides: readPartOverrides() });
-}
-=======
 function cfgWithOverrides(cfg) { return Object.assign({}, cfg || S.cfg, { stepOverrides: readPartOverrides() }); }
->>>>>>> Stashed changes
 function readOrders() { try { return JSON.parse(localStorage.getItem('bmBendOrders') || '{}') || {}; } catch (e) { return {}; } }
 function writeOrder(rec) { const all = readOrders(); if (rec) all[partKey(S.name)] = rec; else delete all[partKey(S.name)]; try { localStorage.setItem('bmBendOrders', JSON.stringify(all)); } catch (e) {} }
 function savedOrder(n) {
@@ -920,8 +522,6 @@ function savedOrder(n) {
 }
 const mang = d => 180 - d;
 let replanSeq = 0;
-<<<<<<< Updated upstream
-=======
 
 /* Bend line to the edge the back gauge touches (flat part, mm) */
 function edgeDists() {
@@ -943,7 +543,6 @@ function edgeDists() {
   } catch (e) {}
 }
 
->>>>>>> Stashed changes
 function applyPlanResult(planData, fresh) {
   const m = S.model;
   for (const st of (planData.steps || [])) {
@@ -964,77 +563,6 @@ function applyPlanResult(planData, fresh) {
   if (!fresh) S.u = clamp(S.u || 0, 0, S.steps.length);
   S._transCache = new Map();
   S._brakePoseKey = '';
-<<<<<<< Updated upstream
-  if (S.activeBatchId) {
-    const curItem = S.batch.find(x => x.id === S.activeBatchId);
-    if (curItem && curItem.name === S.name && S.mesh0) syncBatchItem(curItem, S.mesh0, S.model, S.plan);
-  }
-  renderSteps(); renderTimeline(); renderSetup(); applyAll(); updateBar();
-  if (homeView) homeView.render();
-  if (drawingTab) drawingTab.invalidate();
-  if (bendcutTab) bendcutTab.invalidate();
-}
-function recomputeSync(fresh) {
-  S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });   // goosenecks fixed one way round in Setup (auto: the planner picks per bend)
-  const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
-  SM.buildKinematics(m, mat.k);
-  const so = savedOrder(m.groups.length);
-  if (!so.order) { const r = readTools()[partKey(S.name)]; if (r && r.n === m.groups.length && Array.isArray(r.order) && r.order.length === r.n) so.order = r.order; }
-  S.cfg.forcePunch = S.cfg.forceDie = null;
-  const cfgP = cfgWithOverrides(S.cfg);
-  const plan = SM.planSequence(m, cfgP, null, so.order);
-  // blocked with today's tooling: would the back-ordered sizes fix it? (tells designers whether it is the part or the tools)
-  let plannedFix = false, plannedLens = [];
-  if (!plan.feasible && !S.cfg.usePlanned && S.cfg.plannedSegments && S.cfg.plannedSegments.length) {
-    try {
-      const pp = SM.planSequence(m, Object.assign({}, cfgP, { usePlanned: true }), null, so.order);
-      plannedFix = pp.feasible;
-      if (pp.feasible) {
-        const own = new Set(S.cfg.dies.concat(S.cfg.punches).flatMap(t => (t.segments || S.cfg.segments)).map(x => (+x).toFixed(2)));
-        plannedLens = [...new Set(pp.steps.flatMap(st => [].concat((st.eval.stack && st.eval.stack.parts) || [], (st.eval.dieStack && st.eval.dieStack.parts) || [])).map(x => (+x).toFixed(2)).filter(x => !own.has(x)))].map(Number).sort((a, b) => a - b);
-      }
-    } catch (e) {}
-  }
-  applyPlanResult(Object.assign({}, plan, { orderSrc: so.src, plannedFix, plannedLens }), fresh);
-}
-async function recompute(fresh) {
-  if (!S.model) return;
-  if (fresh || !(S.occt && S.occt.worker)) {
-    recomputeSync(fresh);
-    return;
-  }
-  const mySeq = ++replanSeq;
-  S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
-  const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
-  SM.buildKinematics(m, mat.k);
-  S.cfg.forcePunch = S.cfg.forceDie = null;
-  const cfgSend = cfgWithOverrides(S.cfg);
-  const showTimer = setTimeout(() => { if (mySeq === replanSeq) setStatus('Updating bend plan\u2026', null); }, 120);
-  try {
-    const so = savedOrder(m.groups.length);
-    if (!so.order) { const r = readTools()[partKey(S.name)]; if (r && r.n === m.groups.length && Array.isArray(r.order) && r.order.length === r.n) so.order = r.order; }
-    const btRec = readTools()[partKey(S.name)] || null;
-    const ordRec = so.order && !so.src && btRec && Array.isArray(btRec.order) ? { own: { n: m.groups.length, order: so.order }, proven: null } : savedOrderRec(S.name);
-    const res = (m.groups.length > 7 && !so.order && EvalPool.canUse())
-      ? await SimWorker.replanParallel(S.mesh0, S.name, partKey(S.name), cfgSend, ordRec, m.groups.length, (pct, text) => {
-          if (mySeq === replanSeq) { clearTimeout(showTimer); setStatus(text || 'Re-planning bends\u2026', pct); }
-        })
-      : await SimWorker.replan(
-          { name: S.name, partKey: partKey(S.name), mesh: S.mesh0, cfg: cfgSend, savedOrderRec: ordRec, fixedOrder: so.order, orderSrc: so.src },
-          (pct, text) => {
-            if (mySeq === replanSeq) { clearTimeout(showTimer); setStatus(text || 'Re-planning bends\u2026', pct); }
-          }
-        );
-    clearTimeout(showTimer);
-    if (mySeq !== replanSeq) return;
-    $('loading').hidden = true;
-    applyPlanResult(res.plan, false);
-  } catch (e) {
-    clearTimeout(showTimer);
-    $('loading').hidden = true;
-    if (mySeq === replanSeq) recomputeSync(fresh);
-  }
-=======
   renderSteps(); renderTimeline(); renderBends(); renderSetup(); applyAll(); updateBar();
   if (S.activeBatchId) {
     const it = S.batch.find(p => p.id === S.activeBatchId);
@@ -1043,7 +571,6 @@ async function recompute(fresh) {
   }
   if (drawingTab) drawingTab.invalidate();
   if (bendcutTab) bendcutTab.invalidate();
->>>>>>> Stashed changes
 }
 function recomputeSync(fresh) {
   S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
@@ -1417,12 +944,8 @@ function applyPart() {
   S.mesh.quaternion.copy(S.q); S.mesh.position.copy(S.off);
   grid.visible = true; grid.position.set(0, 0, 0); grid.quaternion.identity(); grid.rotation.x = Math.PI / 2; toolsGroup.visible = false;
 }
-<<<<<<< Updated upstream
-// brake play head: pull-turn-slide transition (steps 2+), approach punch down, bend stroke, punch lift
-=======
 
 // brake play head: pull part back -> flip/rotate in clear air -> slide in -> punch down -> bend -> punch lift
->>>>>>> Stashed changes
 const TRANS_END = 0.44, APP_END_TRANS = 0.54, APP_END_FIRST = 0.18, BEND_END = 0.90;
 const smooth5 = t => { t = clamp(t, 0, 1); return t * t * t * (t * (t * 6 - 15) + 10); };
 const tcOf = st => {
@@ -1434,12 +957,7 @@ const tcOf = st => {
 function setHead(h) {
   S.h = clamp(h, 0, 1);
   S.phase = S.h < 0.22 ? 'approach' : 'bend';
-<<<<<<< Updated upstream
-  S.transU = 1;
-  S.transStage = null;
-=======
   S.transU = 1; S.transStage = null;
->>>>>>> Stashed changes
   S.ap = smooth5(Math.min(1, S.h / 0.22));
   S.p = Math.max(0, (S.h - 0.22) / 0.78);
 }
@@ -1451,38 +969,17 @@ function setBrakePhase(f, hasTrans) {
     S.phase = 'trans';
     S.transU = clamp(f / appStart, 0, 1);
     S.transStage = S.transU < 0.30 ? 'pull' : S.transU < 0.74 ? 'turn' : 'in';
-<<<<<<< Updated upstream
-    S.ap = 0;
-    S.p = S.unfold ? 1 : 0;
-  } else if (f < appEnd) {
-    S.phase = 'approach';
-    S.transU = 1;
-    S.transStage = null;
-=======
     S.ap = 0; S.p = S.unfold ? 1 : 0;
   } else if (f < appEnd) {
     S.phase = 'approach'; S.transU = 1; S.transStage = null;
->>>>>>> Stashed changes
     S.ap = smooth5((f - appStart) / Math.max(1e-4, appEnd - appStart));
     S.p = S.unfold ? 1 : 0;
   } else if (f <= BEND_END) {
     const sf = (f - appEnd) / (BEND_END - appEnd);
-<<<<<<< Updated upstream
-    S.phase = 'bend';
-    S.transU = 1;
-    S.transStage = null;
-    S.ap = 1;
-    S.p = S.unfold ? clamp(1 - sf, 0, 1) : clamp(sf, 0, 1);
-  } else {
-    S.phase = 'lift';
-    S.transU = 1;
-    S.transStage = null;
-=======
     S.phase = 'bend'; S.transU = 1; S.transStage = null; S.ap = 1;
     S.p = S.unfold ? clamp(1 - sf, 0, 1) : clamp(sf, 0, 1);
   } else {
     S.phase = 'lift'; S.transU = 1; S.transStage = null;
->>>>>>> Stashed changes
     S.ap = 1 - smooth5((f - BEND_END) / (1 - BEND_END));
     S.p = S.unfold ? 0 : 1;
   }
@@ -1505,19 +1002,10 @@ function brakeFrameFromPts(pts, xc) {
 function getBrakeTransition(prevSt, st, unfold) {
   if (!prevSt || !st || !S.rootRef || S.rootRef.length < 3) return null;
   S._transCache = S._transCache || new Map();
-<<<<<<< Updated upstream
-  const key = prevSt.i + '>' + st.i + '|' + (unfold ? 1 : 0) + '|' + prevSt.b.flip + '|' + st.b.flip;
-  let tr = S._transCache.get(key);
-  if (!tr) {
-    const m = S.model;
-    const step = Math.max(1, Math.floor(m.nV / 250));
-    const sampleVl = [];
-=======
   const key = prevSt.i + '>' + st.i + '|' + (unfold ? 1 : 0) + '|' + prevSt.b.flip + '|' + st.b.flip + '|' + S.gaugeMode;
   let tr = S._transCache.get(key);
   if (!tr) {
     const m = S.model, step = Math.max(1, Math.floor(m.nV / 250)), sampleVl = [];
->>>>>>> Stashed changes
     for (let v = 0; v < m.nV; v += step) sampleVl.push(v);
     const vl = S.rootRef.concat(sampleVl);
     const tc0 = tcOf(prevSt), tc1 = tcOf(st);
@@ -1534,47 +1022,6 @@ function getBrakeTransition(prevSt, st, unfold) {
         if (py < y0) y0 = py; if (py > y1) y1 = py;
         if (pz < z0) z0 = pz; if (pz > z1) z1 = pz;
       }
-<<<<<<< Updated upstream
-      return {
-        ctr: new THREE.Vector3((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2),
-        maxR: Math.hypot((x1 - x0) / 2, (y1 - y0) / 2, (z1 - z0) / 2),
-        maxY: y1,
-      };
-    };
-    const b0 = bounds(bp0.pts, prevSt.b.xc + tc0);
-    const b1 = bounds(bp1.pts, st.b.xc + tc1);
-
-    const q0 = new THREE.Quaternion(), q1 = new THREE.Quaternion();
-    const tmpP = new THREE.Vector3(), tmpS = new THREE.Vector3();
-    F0r.decompose(tmpP, q0, tmpS);
-    F1r.decompose(tmpP, q1, tmpS);
-    if (q0.dot(q1) < 0) q1.set(-q1.x, -q1.y, -q1.z, -q1.w);
-    let qMid = null;
-    if (Math.abs(q0.dot(q1)) < 0.08) {
-      qMid = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2).multiply(q0);
-    }
-
-    const c0 = b0.ctr;
-    const c1 = c0.clone().applyMatrix4(F0r.clone().invert()).applyMatrix4(F1r);
-    const F1c = new THREE.Matrix4().compose(c1, q1, _ONE_SCALE);
-    const F1inv = F1c.clone().invert();
-
-    const ang = 2 * Math.acos(clamp(Math.abs(q0.dot(q1)), 0, 1));
-    const clearY = Math.min(540, Math.max(210, Math.max(b0.maxR, b1.maxR) + 115, Math.max(b0.maxY, b1.maxY) + 100));
-    const stageY = Math.min(c0.y - 150, c1.y - 150, -clearY);
-    const liftGap = 8;
-    const flipArc = ang > 0.25 ? 28 : 0;
-    const foot = FOOT();
-    const prevXR = gaugeXR(prevSt);
-    const prevFingers = (prevSt.b.fingers && prevSt.b.fingers.length ? prevSt.b.fingers : [0]).slice().sort((a, b) => a - b).map(fx => fx - tc0);
-    const prevBarX = prevFingers.length ? (prevFingers[0] + prevFingers[prevFingers.length - 1]) / 2 : -tc0;
-    const prevEndY = gaugeRead(prevSt.b) + foot + gaugeDY(prevSt, unfold ? 0 : 1) + prevXR.dx;
-    const prevEndContactY = prevEndY - (prevSt.b.fingerPos === 'toe' ? foot : 0);
-    const prevEndZ = gaugeHeight(prevSt.b) + prevXR.dr;
-    const prevTip = bp0.innerApexZ;
-
-    tr = { c0, c1, q0, q1, qMid, F1inv, stageY, liftGap, flipArc, prevEndY, prevEndContactY, prevEndZ, prevBarX, prevFingers, tc0, tc1, prevTip };
-=======
       return { ctr: new THREE.Vector3((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2), maxR: Math.hypot((x1 - x0) / 2, (y1 - y0) / 2, (z1 - z0) / 2), maxY: y1 };
     };
     const b0 = bounds(bp0.pts, prevSt.b.xc + tc0), b1 = bounds(bp1.pts, st.b.xc + tc1);
@@ -1600,15 +1047,11 @@ function getBrakeTransition(prevSt, st, unfold) {
     const prevBarX = (prevFingers[0] + prevFingers[prevFingers.length - 1]) / 2;
 
     tr = { c0, c1, q0, q1, qMid, F1inv, stageY, liftGap, flipArc, prevEndY, prevEndContactY, prevEndZ, prevFingers, prevBarX, tc0, tc1, prevTip: bp0.innerApexZ };
->>>>>>> Stashed changes
     S._transCache.set(key, tr);
   }
   return tr;
 }
-<<<<<<< Updated upstream
-=======
 
->>>>>>> Stashed changes
 function applyBrake() {
   const m = S.model, st = S.steps[S.stepIdx], b = st.b, die = st.ev.die;
   const poseKey = [S.stepIdx, S.p.toFixed(4), b.flip, die ? die.id : '', S.unfold ? 1 : 0].join('|');
@@ -1619,12 +1062,8 @@ function applyBrake() {
     const P = bp.pose.pos, N = bp.pose.nor, nV = m.nV;
     for (let v = 0; v < nV; v++) {
       const q = bp.toBrake([P[3 * v], P[3 * v + 1], P[3 * v + 2]]), n = bp.toBrakeDir([N[3 * v], N[3 * v + 1], N[3 * v + 2]]);
-<<<<<<< Updated upstream
-      S.pos[3 * v] = q[0] - b.xc - tcNow; S.pos[3 * v + 1] = q[1]; S.pos[3 * v + 2] = q[2]; S.nor[3 * v] = n[0]; S.nor[3 * v + 1] = n[1]; S.nor[3 * v + 2] = n[2];
-=======
       S.pos[3 * v] = q[0] - b.xc - tcNow; S.pos[3 * v + 1] = q[1]; S.pos[3 * v + 2] = q[2];
       S.nor[3 * v] = n[0]; S.nor[3 * v + 1] = n[1]; S.nor[3 * v + 2] = n[2];
->>>>>>> Stashed changes
     }
     const sg = new Array(m.groups.length).fill(0); st.formedBefore.forEach(g => sg[g] = 1); sg[st.gid] = S.p;
     S.hitV = null;
@@ -1632,12 +1071,8 @@ function applyBrake() {
       S.hitV = new Uint8Array(nV); const names = new Set(), act = st.gid;
       for (let v = 0; v < nV; v++) {
         if (m.zT[v] === 1 && m.edgeOfPiece.has(m.zI[v]) && m.edgeOfPiece.get(m.zI[v]).group === act) continue;
-<<<<<<< Updated upstream
-        const h = SM.obstacleHit(cfgFor(st.ev), st.ev, b, bp.innerApexZ, S.pos[3 * v] + b.xc + tcNow, S.pos[3 * v + 1], S.pos[3 * v + 2]); if (h) { S.hitV[v] = 1; names.add(h); }
-=======
         const h = SM.obstacleHit(cfgFor(st.ev), st.ev, b, bp.innerApexZ, S.pos[3 * v] + b.xc + tcNow, S.pos[3 * v + 1], S.pos[3 * v + 2]);
         if (h) { S.hitV[v] = 1; names.add(h); }
->>>>>>> Stashed changes
       }
       const fix = S.model && S.model.fieldPart ? 'No tooling on hand clears it (see the steps list).' : S.plannedFix ? 'It needs a tool length you do not have yet, or a design change (see the steps list).' : 'Design change needed (see the steps list).';
       S._lastAlert = names.size ? '\u2716 Collision: the part hits ' + [...names].join(', ') + '. ' + fix : '\u2716 This bend has no clean setup. ' + fix;
@@ -1645,13 +1080,7 @@ function applyBrake() {
       S._lastAlert = null;
     }
     colorize(st.gid, sg);
-<<<<<<< Updated upstream
-    S._tipBase = bp.innerApexZ;
-    S._brakePoseKey = poseKey;
-    S._geoDirty = true;
-=======
     S._tipBase = bp.innerApexZ; S._brakePoseKey = poseKey; S._geoDirty = true;
->>>>>>> Stashed changes
   } else {
     S._geoDirty = false;
   }
@@ -1669,13 +1098,7 @@ function applyBrake() {
     activeTr = tr;
     if (tr) {
       const f = S.transU;
-<<<<<<< Updated upstream
-      const uPull = smooth5(f / 0.36);
-      const uTurn = smooth5((f - 0.20) / 0.60);
-      const uIn = smooth5((f - 0.64) / 0.36);
-=======
       const uPull = smooth5(f / 0.36), uTurn = smooth5((f - 0.20) / 0.60), uIn = smooth5((f - 0.64) / 0.36);
->>>>>>> Stashed changes
       if (tr.qMid) {
         if (uTurn < 0.5) _TMP_QUAT.slerpQuaternions(tr.q0, tr.qMid, uTurn * 2);
         else _TMP_QUAT.slerpQuaternions(tr.qMid, tr.q1, (uTurn - 0.5) * 2);
@@ -1702,64 +1125,14 @@ function applyBrake() {
   S.tipNow = tip;
   updateGauge(activeTr);
 }
-<<<<<<< Updated upstream
-/* Back gauge: where the X axis (front-back, from the die centre) is right now (retract recommendation applied or not) and whether the part is in the fingers */
-// Back gauge move during the stroke (BendCut retract): distance and speed, per step. The move starts when the punch pinches the sheet
-// (start of the bend) and runs at the set speed. Default: what the plan needs when a flange formed earlier swings into the fingers, else 0.
-const bendSec = () => S.cfg.machine.bendSec > 0 ? S.cfg.machine.bendSec : 2;   // punch touching the sheet to full bend, seconds
-function autoSpeed(g) {   // in/min: fast enough to stay ahead of the part at every point of the stroke, with 25% to spare
-  if (!g || !g.needAt) return 0; let v = 0; const N = g.needAt.length;
-  g.needAt.forEach((d, k) => { const pk = k / (N - 1); if (d > 0 && pk > 0) v = Math.max(v, d / IN / (pk * bendSec())); });
-  return v ? Math.max(5, Math.ceil(v * 60 * 1.25 / 5) * 5) : 0;   // in/s -> in/min, rounded up to 5 in/min
-}
-function gaugeMove(st) {
-  const g = st.gauge, u = (bendTools(S.model.groups.length)[st.gid] || {}).move;
-  const auto = { d: g ? Math.ceil(g.delta / IN * 100) / 100 : 0, v: g ? (g.pFirst <= 0 ? 0 : autoSpeed(g)) : 0 };
-  const uv = u ? (u.vm != null ? u.vm : u.v != null ? u.v * 60 : null) : null;   // older saves kept in/s
-  if (u && (u.d != null || uv != null)) return { d: u.d != null ? u.d : auto.d, v: uv != null ? uv : auto.v, user: true, auto };
-  return Object.assign({ user: false, auto }, auto);
-}
-// Back gauge X and R for a step (mm, as BendCut reads them): the simulator's setting, or the operator's own typed on the step card
-function gaugeXR(st) {
-  const b = st.b, ax = gaugeRead(b) + (S.cfg.machine.rOffset || 0), ar = gaugeHeight(b), u = bendTools(S.model.groups.length)[st.gid] || {};
-  const x = u.gx != null ? u.gx * IN : ax, r = u.gr != null ? u.gr * IN : ar;
-  return { x, r, ax, ar, dx: x - ax, dr: r - ar, user: u.gx != null || u.gr != null };
-}
-// before the stroke when the formed flange already sits in the fingers' path; otherwise from the pinch point at the set speed
-const moveBefore = st => !!(st.gauge && st.gauge.pFirst <= 0);
-=======
 
 /* ---------------- back gauge & rigid carriage animation ---------------- */
->>>>>>> Stashed changes
 function gaugeDY(st, p) {
   const g = st.gauge; if (!g || S.gaugeMode !== 'retract') return 0;
   if (g.pFirst <= 0) return g.delta;
   const span = Math.max(0.05, g.pFirst - g.pStart), u = clamp((p - g.pStart) / span, 0, 1);
   return g.delta * ease(u);
 }
-<<<<<<< Updated upstream
-// the part runs into the fingers at this point of the stroke with the step's gauge move
-function gaugeHitAt(st, p) {
-  const g = st.gauge; if (!g || !g.hitAt) return false; const N = g.hitAt.length, k = clamp(Math.round(p * (N - 1)), 0, N - 1);
-  if (!g.hitAt[k]) return false; const need = g.needAt ? g.needAt[k] : g.delta; return gaugeDY(st, k / (N - 1)) + gaugeXR(st).dx + 0.05 < need;
-}
-function gaugeStillHits(st) { const g = st.gauge; if (!g || !g.hitAt) return -1; for (let k = 0; k < g.hitAt.length; k++) if (gaugeHitAt(st, k / (g.hitAt.length - 1))) return k / (g.hitAt.length - 1); return -1; }
-function updateGauge(activeTr) {
-  const st = S.steps[S.stepIdx], al = $('gAlert'), foot = FOOT(), xr = gaugeXR(st), dy = gaugeDY(st, S.p) + xr.dx, mv = gaugeMove(st);
-  const yNow = gaugeRead(st.b) + foot + dy;
-  const zNow = gaugeHeight(st.b) + xr.dr;
-  const contactNow = yNow - (st.b.fingerPos === 'toe' ? foot : 0);
-  const fh = S.cfg.machine.fingerHeight || 9.525;
-  let contactY = contactNow;
-
-  if (gaugeGroup) {
-    if (activeTr && S.phase === 'trans' && S.transU < 1) {
-      // Finish backgauge positioning as the operator turns/flips the part, before sliding in
-      const w = 1 - smooth5((S.transU - 0.08) / 0.72);
-      gaugeGroup.position.x = 0;
-      gaugeGroup.position.y = yNow + (activeTr.prevEndY - yNow) * w;
-      gaugeGroup.position.z = zNow + (activeTr.prevEndZ - zNow) * w;
-=======
 function updateGauge(activeTr) {
   const st = S.steps[S.stepIdx], g = st.gauge, al = $('gAlert'), seg = $('gSeg'), R = st.b.R, dy = gaugeDY(st, S.p);
   const foot = S.cfg.machine.fingerFoot || 25.4, fh = S.cfg.machine.fingerHeight;
@@ -1776,33 +1149,10 @@ function updateGauge(activeTr) {
       const w = 1 - smooth5((S.transU - 0.08) / 0.72);
       gaugeGroup.position.set(0, riserY + (activeTr.prevEndY - riserY) * w, zNow + (activeTr.prevEndZ - zNow) * w);
       curContactY = contactY + (activeTr.prevEndContactY - contactY) * w;
->>>>>>> Stashed changes
       if (S.gaugeBarMesh) {
         const bx = S.gaugeBarMesh.userData.targetX || 0;
         S.gaugeBarMesh.position.x = bx + (activeTr.prevBarX - bx) * w;
       }
-<<<<<<< Updated upstream
-      const pf = activeTr.prevFingers || [];
-      (S.fingerGroups || []).forEach((fg, idx) => {
-        const tx = fg.userData.targetX || 0;
-        let sx = tx;
-        if (pf.length === S.fingerGroups.length) sx = pf[idx];
-        else if (pf.length) sx = pf.reduce((best, q) => Math.abs(q - tx) < Math.abs(best - tx) ? q : best, pf[0]);
-        fg.position.x = tx + (sx - tx) * w;
-      });
-      contactY = contactNow + (activeTr.prevEndContactY - contactNow) * w;
-    } else {
-      gaugeGroup.position.set(0, yNow, zNow);
-      if (S.gaugeBarMesh) S.gaugeBarMesh.position.x = S.gaugeBarMesh.userData.targetX || 0;
-      (S.fingerGroups || []).forEach(fg => { fg.position.x = fg.userData.targetX || 0; });
-    }
-  }
-  const zDim = (gaugeGroup ? gaugeGroup.position.z : zNow) + fh + 12;
-  if (S.dimLine) { S.dimLine.position.z = zDim; S.dimLine.scale.y = Math.max(0.001, contactY); }
-  if (S.dimZeroTick) S.dimZeroTick.position.z = zDim;
-  if (S.dimEndTick) S.dimEndTick.position.set(0, Math.max(0, contactY), zDim);
-  const hit = gaugeHitAt(st, S.p);
-=======
       if (S.fingerGroups && activeTr.prevFingers && activeTr.prevFingers.length) {
         S.fingerGroups.forEach((fg, idx) => {
           const tx = fg.userData.targetX || 0;
@@ -1822,7 +1172,6 @@ function updateGauge(activeTr) {
   if (S.dimEndTick) { S.dimEndTick.position.y = curContactY; S.dimEndTick.position.z = dimZ; }
 
   const hit = !!g && S.gaugeMode === 'fixed' && g.hitAt[clamp(Math.round(S.p * (g.hitAt.length - 1)), 0, g.hitAt.length - 1)];
->>>>>>> Stashed changes
   (S.fingerMats || []).forEach(mt => mt.color.set(hit ? 0xe5484d : 0xc7ccd1));
   if (!g) { if (al) al.hidden = true; return; }
   if (!al) return;
@@ -1903,22 +1252,6 @@ function buildTools() {
   const addDie = (c, len) => eachSeg(c, len, st.ev.dieStack || st.ev.stack, (cc, l) => {
     addMesh(extrudeYZ(SM.dieProfile(die), l), 0x7d8a94, true).position.x = cc; addMesh(new THREE.BoxGeometry(l, 12.7, 12.7).translate(0, 0, -die.height - 6.35), 0x6f7c86, true).position.x = cc; });
   (b.dieBlocks || []).forEach(dbk => addDie(dbk.c - tc, dbk.len));
-<<<<<<< Updated upstream
-  blocks.forEach(bl => {   // the tooling sits centred on the brake bed (x = 0) while the part slides to -tc
-    if (!b.dieBlocks) addDie(bl.c - tc, bl.len);
-    eachSeg(bl.c - tc, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); });
-  });
-  // back gauge: bar + two flat-faced fingers, front faces at y = R
-  
-  { // the T-slot base the dies sit on (measured from the team's CAD: 2.362 in wide, 1.19 in tall, 0.5 in slot for the die tang); below it the machine is drawn as a plain block
-    const M0 = S.cfg.machine, th = M0.tableHalf || 30, bh = M0.bedHalf || 420.29, bt = M0.baseH || 30.23, sh = M0.slotHalf || 6.92, sdp = M0.slotDepth || 13.34;
-    const H = die.height, sec = [[-th, -H - bt], [th, -H - bt], [th, -H], [sh, -H], [sh, -H - sdp], [-sh, -H - sdp], [-sh, -H], [-th, -H]];
-    addMesh(extrudeYZ(sec, 2 * bh), 0x6b767e, true).position.x = 0;
-    // 1/4-20 hex head bolts in the tapped holes, tightened from the front of the base (they clamp the die tangs): 3, 9 and 15 in each side of centre
-    const bz = -H - bt + 21.97, stand = 7.9;   // bolt axis height (from the team's CAD); the head stands about 5/16 in off the face
-    const hexG = new THREE.CylinderGeometry(6.41, 6.41, 4.0, 6), shankG = new THREE.CylinderGeometry(3.17, 3.17, stand - 4.0, 16);
-    [-381, -228.6, -76.2, 76.2, 228.6, 381].forEach(xb => [-1].forEach(sd => {   // front side only
-=======
   blocks.forEach(bl => {
     if (!b.dieBlocks) addDie(bl.c - tc, bl.len);
     eachSeg(bl.c - tc, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); });
@@ -1930,7 +1263,6 @@ function buildTools() {
     const bz = -H - bt + 21.97, stand = 7.9;
     const hexG = new THREE.CylinderGeometry(6.41, 6.41, 4.0, 6), shankG = new THREE.CylinderGeometry(3.17, 3.17, stand - 4.0, 16);
     [-381, -228.6, -76.2, 76.2, 228.6, 381].forEach(xb => [-1].forEach(sd => {
->>>>>>> Stashed changes
       const h = addMesh(hexG.clone().rotateY(Math.PI / 6), 0x3a4148, true); h.position.set(xb, sd * (th + stand - 2.0), bz);
       const sk = addMesh(shankG.clone(), 0x8a949c, false); sk.position.set(xb, sd * (th + (stand - 4.0) / 2), bz);
     }));
@@ -1950,33 +1282,6 @@ function buildTools() {
     const F = SM.FRAME;
     addMesh(new THREE.BoxGeometry(2 * bh, 2 * F.plateHalf, F.plateDepth).translate(0, 0, -H - bt - F.plateDepth / 2), 0x59636b, true).position.x = 0;
     const fpoly = F.poly.map(q => [q[0], q[1] - H]);
-<<<<<<< Updated upstream
-    [-1, 1].forEach(sd => { const fm = addMesh(extrudeYZ(fpoly, F.xOut - F.xIn), 0xa3acb3, true); fm.material.transparent = true; fm.material.opacity = 0.5; fm.material.depthWrite = false; fm.position.x = sd * (F.xIn + F.xOut) / 2; S.frameMeshes = (S.frameMeshes || []); S.frameMeshes.push(fm); });
-  }
-  gaugeGroup = new THREE.Group(); toolsGroup.add(gaugeGroup); S.fingerMats = []; S.fingerGroups = []; S.gaugeBarMesh = null;
-  const M = S.cfg.machine, half = (M.fingerWidth || 50.8) / 2, fh = M.fingerHeight, below = M.fingerBelow != null ? M.fingerBelow : 9.525, body = M.fingerBody || 76.2, foot = M.fingerFoot || 25.4, sw = (M.slotW || 31.78) / 2, sd = M.slotD || 29.2, rr = (fh + below) / 2, cz = (fh - below) / 2, R = b.R;
-  const put = (mm, grp) => { toolsGroup.remove(mm); mm.material.side = THREE.DoubleSide; grp.add(mm); return mm; };
-  // Build the entire backgauge carriage in its own riser-datum frame (y = 0 at riser face, -foot at toe, z = 0 at lower ledge top)
-  const fSorted = (b.fingers.length ? b.fingers : [0]).slice().sort((a, c) => a - c);
-  const barX = fSorted.length ? (fSorted[0] + fSorted[fSorted.length - 1]) / 2 - tc : -tc;
-  const barMesh = put(addMesh(new THREE.BoxGeometry(260, 26, 50).translate(0, body + 13, 5), 0x66737d, true), gaugeGroup);
-  barMesh.position.x = barX; barMesh.userData.targetX = barX; S.gaugeBarMesh = barMesh;
-  const yc = body - rr, arc = []; for (let i = 0; i <= 12; i++) { const a = -Math.PI / 2 + Math.PI * i / 12; arc.push([yc + rr * Math.cos(a), cz + rr * Math.sin(a)]); }
-  const blockPoly = [[-foot, -below], [body - sd, -below], [body - sd, fh], [0, fh], [0, 0], [-foot, 0]];
-  const tangPoly = [[body - sd, -below], [yc, -below]].concat(arc, [[yc, fh], [body - sd, fh]]);
-  fSorted.forEach(fx => {
-    const fg = new THREE.Group(); fg.position.x = fx - tc; fg.userData.targetX = fx - tc; gaugeGroup.add(fg); S.fingerGroups.push(fg);
-    const mk = (poly, w, x0) => { const mm = put(addMesh(extrudeYZ(poly, w).translate(x0, 0, 0), 0xc7ccd1, true), fg); S.fingerMats.push(mm.material); return mm; };
-    mk(blockPoly, 2 * half, 0); const tw = half - sw; mk(tangPoly, tw, sw + tw / 2); mk(tangPoly, tw, -(sw + tw / 2));
-    put(addMesh(new THREE.CylinderGeometry(3.97, 3.97, 2 * half + 6, 20).rotateZ(Math.PI / 2).translate(0, yc, cz), 0x2b3238, false), fg);   // 5/16 dowel pin
-    [-12.7, 12.7].forEach(hx => put(addMesh(new THREE.CylinderGeometry(3.2, 3.2, 0.6, 16).rotateX(Math.PI / 2).translate(hx, -12.7, 0.2), 0x20262b, false), fg));   // 1/4-20 tapped holes
-  });
-  // R dimension line on top of the fingers (updated dynamically in updateGauge)
-  const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0)]), new THREE.LineBasicMaterial({ color: C.accent })); toolsGroup.add(ln); S.dimLine = ln; S.dimR = R;
-  const mkTick = () => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-8, 0, 0), new THREE.Vector3(8, 0, 0)]), new THREE.LineBasicMaterial({ color: C.accent })); toolsGroup.add(l); return l; };
-  S.dimZeroTick = mkTick(); S.dimEndTick = mkTick();
-  // die centre line marker on the bed
-=======
     [-1, 1].forEach(sd => { const fm = addMesh(extrudeYZ(fpoly, F.xOut - F.xIn), 0xa3acb3, true); fm.material.transparent = true; fm.material.opacity = 0.5; fm.material.depthWrite = false; fm.position.x = sd * (F.xIn + F.xOut) / 2; S.frameMeshes.push(fm); });
   }
 
@@ -2012,7 +1317,6 @@ function buildTools() {
   S.dimZeroTick = tickLine(); toolsGroup.add(S.dimZeroTick);
   S.dimEndTick = tickLine(); toolsGroup.add(S.dimEndTick);
 
->>>>>>> Stashed changes
   const cl = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-L / 2 - 20, 0, 0.2), new THREE.Vector3(L / 2 + 20, 0, 0.2)]), new THREE.LineDashedMaterial({ color: C.accent, dashSize: 6, gapSize: 4 })); cl.computeLineDistances(); toolsGroup.add(cl);
 }
 
@@ -2032,17 +1336,12 @@ function fitBrake(kind) {
 function setView(v, force) {
   if (!force && S.view === v) return;
   S.view = v; S.playing = false; toolsKey = '';
-<<<<<<< Updated upstream
-  $('legend').style.display = '';
-  if (v === 'part') { applyTimelineU(timelineU()); if (S.size) fitPart(); } else { applyTimelineU(force ? 0 : timelineU()); if (S.steps.length) fitBrake(S.cam); }
-=======
   if ($('vPart')) $('vPart').setAttribute('aria-pressed', v === 'part');
   if ($('vBrake')) $('vBrake').setAttribute('aria-pressed', v === 'brake');
   if ($('camSeg')) $('camSeg').hidden = v !== 'brake';
   if ($('legend')) $('legend').style.display = '';
   if (v === 'part') { applyTimelineU(timelineU()); if (S.size) fitPart(); }
   else { applyTimelineU(force ? 0 : timelineU()); if ($('cSide')) $('cSide').setAttribute('aria-pressed', S.cam === 'side'); if ($('c3d')) $('c3d').setAttribute('aria-pressed', S.cam === '3d'); if (S.steps.length) fitBrake(S.cam); }
->>>>>>> Stashed changes
   applyAll(); updateBar();
 }
 function setCam(k) { S.cam = k; if ($('cSide')) $('cSide').setAttribute('aria-pressed', k === 'side'); if ($('c3d')) $('c3d').setAttribute('aria-pressed', k === '3d'); fitBrake(k); S.dirty = true; }
@@ -2056,14 +1355,6 @@ function updateReadout() {
     el.innerHTML = rd('Flat blank', `${inch(f.width, 2)} \u00d7 ${inch(f.height, 2)}`) + rd('Sheet', `${mat.name} 5052`) + rd('Bends', `${done} / ${m.groups.length}`) + (S.model.warnings.length ? rd('Notes', S.model.warnings.length + ' \u2014 see Bends tab') : '');
   } else {
     const st = S.steps[S.stepIdx], b = st.b, off = S.cfg.machine.rOffset || 0;
-<<<<<<< Updated upstream
-    el.innerHTML = rd('Gauge X (lower edge)', inch(gaugeXR(st).x + gaugeDY(st, S.p)), true) + rd('Gauge R (height)', inch(gaugeXR(st).r)) + rd('Finger', b.fingerPos === 'toe' ? 'Bottom (lower edge)' : 'Top (upper edge)') + rd('Punch', b.punch.name.split(' ').slice(0, 3).join(' ')) + rd('Die', st.ev.die ? st.ev.die.name.replace(/^Acute Die /, 'Acute ') : '\u2014') + rd('Punch stack', st.ev.stack ? shortStack(st.ev.stack) : '\u2014') + rd('Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : '\u2014') + rd('Bend angle', `${mang(st.angle).toFixed(0)}\u00b0 \u00b7 ${mang(S.p * st.angle).toFixed(0)}\u00b0 now`);
-  }
-}
-function timelineU() {
-  const N = S.steps.length;
-  if (!N) return 0;
-=======
     const punStack = st.ev.stack ? shortStack(st.ev.stack) : '\u2014';
     const dieStack = st.ev.dieStack ? shortStack(st.ev.dieStack) : null;
     el.innerHTML = rd('Gauge X', inch(gaugeRead(b) + off + gaugeDY(st, S.p)), true)
@@ -2076,7 +1367,6 @@ function timelineU() {
 }
 function timelineU() {
   const N = S.steps.length; if (!N) return 0;
->>>>>>> Stashed changes
   if (S.u != null) return clamp(S.u, 0, N);
   if (S.view === 'part') return S.unfold ? N - S.tt : S.tt;
   const h = S.h == null ? S.p : S.h;
@@ -2085,25 +1375,6 @@ function timelineU() {
   return clamp(boxIdx + localF, 0, N);
 }
 function applyTimelineU(u) {
-<<<<<<< Updated upstream
-  const N = S.steps.length;
-  if (!N) return;
-  S.u = clamp(u, 0, N);
-  const k = clamp(Math.floor(Math.min(S.u, N - 1e-6)), 0, N - 1);
-  const f = S.u >= N ? 1 : (S.u <= 0 ? 0 : clamp(S.u - k, 0, 1));
-  if (S.unfold) {
-    S.tt = N - S.u;
-    S.stepIdx = S.view === 'part' ? clamp(N - 1 - (S.u <= 1e-6 ? 0 : Math.ceil(S.u - 1e-6) - 1), 0, N - 1) : (N - 1 - k);
-  } else {
-    S.tt = S.u;
-    S.stepIdx = S.view === 'part' ? clamp(S.u <= 1e-6 ? 0 : Math.ceil(S.u - 1e-6) - 1, 0, N - 1) : k;
-  }
-  if (S.view === 'brake') {
-    setBrakePhase(f, k > 0);
-  } else {
-    setHead(S.unfold ? 1 - f : f);
-  }
-=======
   const N = S.steps.length; if (!N) return;
   S.u = clamp(u, 0, N);
   const k = clamp(Math.floor(Math.min(S.u, N - 1e-6)), 0, N - 1);
@@ -2112,7 +1383,6 @@ function applyTimelineU(u) {
   else { S.tt = S.u; S.stepIdx = S.view === 'part' ? clamp(S.u <= 1e-6 ? 0 : Math.ceil(S.u - 1e-6) - 1, 0, N - 1) : k; }
   if (S.view === 'brake') setBrakePhase(f, k > 0);
   else setHead(S.unfold ? 1 - f : f);
->>>>>>> Stashed changes
 }
 function renderTimeline() {
   const segs = $('tlSegs'), tl = $('timeline');
@@ -2128,11 +1398,7 @@ function renderTimeline() {
   }).join('');
 }
 function updateBar() {
-<<<<<<< Updated upstream
-  if (!S.model) return;
-=======
   if (!S.model || !S.steps.length) return;
->>>>>>> Stashed changes
   const N = S.steps.length, lab = $('barLab'), tl = $('timeline'), head = $('tlHead');
   const u = timelineU();
   $('bPlay').innerHTML = S.playing ? '&#10073;&#10073;' : '&#9654;';
@@ -2212,61 +1478,6 @@ function stepHTML(st, label) {
   chips.push(b.fingerPos === 'toe' ? '<span class="chip flip">Short flange: use the gauge\u2019s lower edge</span>' : '<span class="chip">Flange reaches the gauge\u2019s upper edge: use it</span>');
   if (st.gauge) chips.push('<span class="chip warn">Retract back gauge</span>');
   if (b.angledContact) chips.push('<span class="chip warn">The gauge touches a sloped flange: the length can be off, so measure it after this bend</span>');
-<<<<<<< Updated upstream
-  if (b.fingerMiss) chips.push(`<span class="chip warn">The ${b.fingerMiss === 'toe' ? 'lower' : 'upper'} finger edge cannot be used for this bend (${b.fingerMiss === 'toe' ? 'the sheet does not reach it clear of the tools' : 'the flange is too short to reach it clear of the die'}), so the ${b.fingerPos === 'toe' ? 'lower' : 'upper'} edge is used</span>`);
-  if (!ev.ok && (ev.userPunch || ev.userDie || b.userFinger)) chips.unshift('<span class="chip bad">Blocked with the tools you picked for this bend. Press \u21ba to go back to the simulator\u2019s choice</span>');
-  const bt = bendTools(S.model.groups.length)[st.gid] || {};
-  // each list shows the setting in use (the simulator's, or the operator's own); a ↺ beside an own choice goes back to the simulator's
-  const sel = (key, opts, cur, label, user) => `<select class="bsel" data-g="${st.gid}" data-k="${key}" aria-label="${label} for bend ${st.gid + 1}">${opts.map(([v, t]) => `<option value="${v}"${(cur || '') === v ? ' selected' : ''}>${t}</option>`).join('')}</select>${user ? ` <span class="mv bselr" role="button" tabindex="0" data-g="${st.gid}" data-k="${key}" title="Back to the simulator's choice" aria-label="Reset ${label.toLowerCase()} for bend ${st.gid + 1}">\u21ba</span>` : ''}`;
-  const short = n => String(n).replace(/\s+(Punch|Die)\b/i, '');
-  const pSel = sel('punch', S.cfg.punches.map(p => [p.id, short(p.name)]), bt.punch || b.punch.id, 'Punch', !!bt.punch);
-  const dSel = sel('die', S.cfg.dies.map(d => [d.id, short(d.name)]), bt.die || ev.die.id, 'Die', !!bt.die);
-  const fSel = sel('finger', [['riser', 'Upper edge'], ['toe', 'Lower edge']], bt.finger || (b.fingerPos === 'toe' ? 'toe' : 'riser'), 'Gauge finger', !!bt.finger);
-  // punch and die stacks: the simulator's, or one the operator picks from the stacks the pieces on hand can make for this bend
-  const stKey = k => k ? k.parts.join('+') + '|' + (+(k.gap || 0)).toFixed(4) : '';
-  const stLbl = k => !k ? 'none fits' : k.split ? k.split.map(x => x.join('+') + '"').join(' | ') : k.parts.map(x => x + '"').join(' + ') + (k.parts.length > 1 ? ' = ' + (k.length / IN).toFixed(2) + '"' : '') + gapTxt(k);
-  const stSel = (key, tool, cur, user, label) => {
-    let L = []; try { L = ev.span ? SM.toolStacks(S.cfg, ev.span, SM.poolFor(S.cfg, tool)).slice(0, 10) : []; } catch (e) {}
-    if (cur && !cur.split && !L.some(k => stKey(k) === stKey(cur))) L.unshift(cur);
-    S.stackOpts = S.stackOpts || {}; S.stackOpts[st.gid + key] = L;
-    if (cur && cur.split && !L.length) return stLbl(cur);   // separate blocks: shown, not picked
-    if (cur && cur.split) return sel(key, [['split', stLbl(cur)]].concat(L.map((k, n) => [String(n), stLbl(k)])), 'split', label, user);
-    const opts = L.map((k, n) => [String(n), stLbl(k)]);
-    const curV = cur ? String(L.findIndex(k => stKey(k) === stKey(cur))) : '';
-    return sel(key, opts, curV, label, user);
-  };
-  const psSel = stSel('pstack', b.punch, ev.stack, !!ev.userPStack, 'Punch stack');
-  const dsSel = stSel('dstack', ev.die, ev.dieStack || ev.stack, !!ev.userDStack, 'Die stack');
-  if (!ev.ok && (ev.userPStack || ev.userDStack) && !(ev.userPunch || ev.userDie || b.userFinger)) chips.unshift('<span class="chip bad">Blocked with the stack you picked for this bend. Press \u21ba to go back to the simulator\u2019s stack</span>');
-  const mvs = gaugeMove(st), hitP = gaugeStillHits(st), xr = gaugeXR(st), x0 = xr.x;
-  if (Math.abs(xr.dx) > 0.0127) chips.push(`<span class="chip warn">X is ${inch(Math.abs(xr.dx), 3)} ${xr.dx > 0 ? 'farther from' : 'closer to'} the die than the simulator's ${inch(xr.ax, 3)}: the bend line moves the same amount, so this flange comes out ${inch(Math.abs(xr.dx), 3)} ${xr.dx > 0 ? 'longer' : 'shorter'} than drawn</span>`);
-  if (b.fingerPos !== 'toe' && xr.x - (S.cfg.machine.rOffset || 0) < ev.die.width / 2) chips.push(`<span class="chip bad">With the upper edge, X must be at least ${inch(ev.die.width / 2)} (half the width of the ${ev.die.name.replace(/\s+Die\b/, '')} die): at ${inch(xr.x)} the lower finger sits over the die and hits it. Use the lower edge for this bend</span>`);
-  if (Math.abs(xr.dr) > 0.0127) chips.push(`<span class="chip warn">R differs from the simulator's ${inch(xr.ar, 3)}: check that the sheet edge sits square against the ${b.fingerPos === 'toe' ? 'lower' : 'upper'} finger edge and the finger clears the die</span>`);
-  if (st.gauge && !mvs.user) chips.push(`<span class="chip warn">Gauge moves back ${moveBefore(st) ? 'before the stroke' : 'during the bend'}: a flange bent earlier swings into the fingers</span>`);
-  if (hitP >= 0) chips.push(`<span class="chip bad">With this gauge move the part hits the fingers at about ${Math.round(hitP * 100)}% of the bend. Move farther or faster (simulator: ${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)</span>`);
-  if (mvs.d > 0 && x0 + mvs.d * IN > S.cfg.machine.rMax) chips.push(`<span class="chip bad">X ${inch(x0 + mvs.d * IN)} after the move is past the X travel of ${inch(S.cfg.machine.rMax)}</span>`);
-  const ed = S.edgeDist && S.edgeDist[st.gid] != null ? S.edgeDist[st.gid] : (ev.ok ? b.R : null);
-  const partOv = readPartOverrides()[st.gid] || {};
-  const ovOff = Number(partOv.fingerOffset || b.fingerOffset || 0);
-  const ovrHtml = (!S.unfold && ev.ok) ? `<div class="step-ovr" data-gid="${st.gid}">
-    <div class="step-ovr-row"><label>Finger slide</label><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="-6.35" title="Slide fingers -0.25 in">\u22120.25"</button><span class="step-ovr-val">${ovOff ? ((ovOff > 0 ? '+' : '') + (ovOff / IN).toFixed(2) + '"') : '0.00"'}</span><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="6.35" title="Slide fingers +0.25 in">+0.25"</button>${ovOff ? `<button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="0">Reset</button>` : ''}</div>
-  </div>` : '';
-  return `<div class="step" role="button" tabindex="0" data-i="${st.i}" aria-current="false">
-    <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0${ed ? ` \u00b7 ${(Math.round(ed / IN * 1e4) / 1e4).toFixed(3)}" to edge` : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
-    <dl class="kv">
-      <dt>Punch</dt><dd>${pSel}</dd>
-      <dt>Punch stack</dt><dd>${psSel}</dd>
-      <dt>Die</dt><dd>${dSel}</dd>
-      <dt>Die stack</dt><dd>${dsSel}</dd>
-      ${ev.length ? `<dt>Bend width</dt><dd>${(Math.round(ev.length / IN * 1e4) / 1e4).toFixed(2)}"</dd>` : ''}
-      <dt>Gauge finger</dt><dd>${fSel}</dd>
-      <dt>X</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gx" value="${(Math.round(xr.x / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge X, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dx) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gx" title="Back to the simulator's X ${(xr.ax / IN).toFixed(3)}&quot;" aria-label="Reset back gauge X">\u21ba</span>` : ''}${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>
-      <dt>R</dt><dd class="gmv"><input type="text" inputmode="decimal" class="gxr" data-g="${st.gid}" data-k="gr" value="${(Math.round(xr.r / IN * 1000) / 1000).toFixed(3)}" aria-label="Back gauge R, inches, bend ${st.gid + 1}">"${xr.user && Math.abs(xr.dr) > 1e-3 ? ` <span class="mv gxrr" role="button" tabindex="0" data-g="${st.gid}" data-k="gr" title="Back to the simulator's R ${(xr.ar / IN).toFixed(3)}&quot;" aria-label="Reset back gauge R">\u21ba</span>` : ''}</dd>
-      <dt>Gauge move</dt><dd class="gmv"><label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="d" value="${mvs.d.toFixed(2)}" aria-label="Gauge move distance, inches, bend ${st.gid + 1}">"</label> at <label><input type="text" inputmode="decimal" class="gmi" data-g="${st.gid}" data-k="v" value="${mvs.v}" aria-label="Gauge move speed, inches per minute, bend ${st.gid + 1}"> in/min</label>${mvs.user ? ` <span class="mv gmr" role="button" tabindex="0" data-g="${st.gid}" title="Back to the simulator's setting (${mvs.auto.d.toFixed(2)}&quot; at ${mvs.auto.v} in/min)" aria-label="Reset gauge move">\u21ba</span>` : ''}</dd>
-      ${b.shift ? `<dt>Part position</dt><dd><b>Slide the part to the ${b.shift} end of the tooling</b> (by eye) so the flange already bent clears the die.</dd>` : ''}
-      ${b.split ? `<dt>Tool blocks</dt><dd><b>${b.toolBlocks.length} separate blocks, one under each flange.</b> Leave the gap between them empty so the walls formed earlier stand clear of the tooling.</dd>` : ''}
-    </dl>${ovrHtml}${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}</div>`;
-=======
   if (ev.ok && !b.soft.length) chips.push('<span class="chip good">Clears tools</span>');
   const dep = b.depth ? `${inch(-b.depth)} below die shoulders` : '\u2014';
   const notes = [];
@@ -2301,7 +1512,6 @@ function stepHTML(st, label) {
       <div class="step-metric"><b>Die stack</b><span>${stackText0(st.ev.dieStack || st.ev.stack)}${st.ev.dieStack ? '' : ' (same)'}</span></div>
       <div class="step-metric"><b>Force &amp; depth</b><span>${ev.tons.toFixed(2)} T (${(ev.tons / S.cfg.machine.tonLimit * 100).toFixed(0)}%) \u00b7 ${dep}</span></div>
     </div>${notes.length ? `<p class="step-note">${notes.join('<br>')}</p>` : ''}<div class="chips">${chips.join('')}</div>${ovrHtml}</div>`;
->>>>>>> Stashed changes
 }
 function renderSteps() {
   const el = $('paneSteps'), m = S.model; if (!m) return;
@@ -2324,39 +1534,6 @@ function renderSteps() {
       : `<p class="hint">Suggested forming order. Pick a step to see it in the brake view. Use \u25b2 \u25bc on a step to change the order; it is saved for this part.</p>`) +
     (Object.keys(readPartOverrides()).length ? `<p class="note">Custom per-step tool/gauge overrides are active for this part. <button class="linkbtn" id="ovrReset">Reset step overrides</button></p>` : '') +
     order.map((st, k) => stepHTML(st, S.unfold ? k + 1 : st.i + 1)).join('');
-<<<<<<< Updated upstream
-  el.querySelectorAll('.step').forEach(b => { b.addEventListener('click', ev => { if (!ev.target.closest('select, .step-ovr, input')) selectStep(+b.dataset.i); });
-    b.addEventListener('keydown', ev => { if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === b) { ev.preventDefault(); selectStep(+b.dataset.i); } }); });
-  el.querySelectorAll('.step-ovr').forEach(o => o.addEventListener('click', ev => ev.stopPropagation()));
-  el.querySelectorAll('.ov-slide').forEach(btn => btn.addEventListener('click', ev => {
-    ev.stopPropagation();
-    const gid = +btn.dataset.gid, delta = parseFloat(btn.dataset.d);
-    const cur = Number((readPartOverrides()[gid] || {}).fingerOffset || 0);
-    const nextOff = delta === 0 ? 0 : Math.round((cur + delta) * 100) / 100;
-    writeStepOverride(gid, { fingerOffset: nextOff }); toolsKey = ''; recompute(false);
-  }));
-  // gauge move typed for one step: only the simulation and the warnings change, the plan stays
-  el.querySelectorAll('.gmi').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation()); x.addEventListener('keydown', ev => ev.stopPropagation());
-    x.addEventListener('change', () => { const gid = +x.dataset.g, st = S.steps.find(q => q.gid === gid), cur = gaugeMove(st), v = Math.max(0, parseFloat(x.value) || 0);
-      const mv = { d: cur.d, vm: cur.v }; mv[x.dataset.k === 'v' ? 'vm' : 'd'] = v; setBendTool(gid, 'move', mv); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; }); });
-  el.querySelectorAll('.gxr').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation()); x.addEventListener('keydown', ev => ev.stopPropagation());
-    x.addEventListener('change', () => { const v = parseFloat(x.value); setBendTool(+x.dataset.g, x.dataset.k, isFinite(v) ? Math.max(0, v) : null); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; }); });
-  el.querySelectorAll('.gxrr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, x.dataset.k, null); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; };
-    x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
-  el.querySelectorAll('.bselr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); const gid = +x.dataset.g; setBendTool(gid, x.dataset.k, null);
-      toolsKey = ''; recompute(false); const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); S.dirty = true; };
-    x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
-  el.querySelectorAll('.gmr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, 'move', null); S._transCache = new Map(); renderSteps(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); S.dirty = true; };
-    x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
-  // punch, die or finger edge picked for one bend: plan again with it (the other bends keep their automatic choice)
-  el.querySelectorAll('.bsel').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation());
-    x.addEventListener('change', () => { const gid = +x.dataset.g, i = S.steps.findIndex(q => q.gid === gid); const kk = x.dataset.k, L = S.stackOpts && S.stackOpts[gid + kk], val = /stack$/.test(kk) ? (x.value !== '' && L && L[+x.value] ? { parts: L[+x.value].parts, length: L[+x.value].length, gap: L[+x.value].gap || 0 } : null) : (x.value || null);
-      setBendTool(gid, kk, val);
-      toolsKey = ''; recompute(false); const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); else if (i >= 0) selectStep(i); S.dirty = true; }); });
-  const moveStep = (i, d) => { const j = i + d; if (j < 0 || j >= S.steps.length) return; const ord = S.plan.order.slice(); [ord[i], ord[j]] = [ord[j], ord[i]];
-    writeOrder({ n: ord.length, order: ord }); toolsKey = ''; S.stepIdx = j; recompute(false); selectStep(j); };
-  el.querySelectorAll('.mv[data-mv]').forEach(b => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); if (b.getAttribute('aria-disabled') !== 'true') moveStep(+b.dataset.i, +b.dataset.mv); };
-=======
   const pickTool = () => { S.cfg.forcePunch = $('fpun').value || null; S.cfg.forceDie = $('fdie').value || null; saveCfg(); toolsKey = ''; recompute(false); S.dirty = true; };
   $('fpun').onchange = pickTool; $('fdie').onchange = pickTool;
   el.querySelectorAll('.step').forEach(b => {
@@ -2382,7 +1559,6 @@ function renderSteps() {
   const moveStep = async (i, d) => { const j = i + d; if (j < 0 || j >= S.steps.length) return; const ord = S.plan.order.slice(); [ord[i], ord[j]] = [ord[j], ord[i]];
     writeOrder({ n: ord.length, order: ord }); toolsKey = ''; S.stepIdx = j; await recompute(false); selectStep(j); };
   el.querySelectorAll('.mv').forEach(b => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); if (b.getAttribute('aria-disabled') !== 'true') moveStep(+b.dataset.i, +b.dataset.mv); };
->>>>>>> Stashed changes
     b.addEventListener('click', go); b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   if ($('ordReset')) $('ordReset').onclick = () => { writeOrder(S.orderSrc === 'proven' ? { n: S.steps.length, off: true } : null); toolsKey = ''; recompute(false); };
   markSteps();
@@ -2413,21 +1589,12 @@ function blockedNote() {
 }
 function markSteps() { document.querySelectorAll('.step').forEach(b => b.setAttribute('aria-current', +b.dataset.i === S.stepIdx ? 'true' : 'false')); }
 function selectStep(i) {
-<<<<<<< Updated upstream
-  const N = S.steps.length;
-  S.stepIdx = i; S.playing = false;
-  const boxIdx = S.unfold ? (N - 1 - i) : i;
-  if (S.view === 'part') {
-    S.u = boxIdx + 1;
-    S.tt = S.unfold ? i : (i + 1);
-=======
   const N = S.steps.length; if (!N) return;
   S.stepIdx = clamp(i, 0, N - 1); S.playing = false;
   const boxIdx = S.unfold ? (N - 1 - S.stepIdx) : S.stepIdx;
   if (S.view === 'part') {
     S.u = boxIdx + 1;
     S.tt = S.unfold ? S.stepIdx : (S.stepIdx + 1);
->>>>>>> Stashed changes
   } else {
     const readyF = boxIdx > 0 && S.rootRef && S.rootRef.length >= 3 ? TRANS_END : 0;
     applyTimelineU(boxIdx + readyF);
@@ -2521,33 +1688,6 @@ function captureBendcutThumb() {
     else renderer.render(scene, camera);
     const src = renderer.domElement;
     if (!src || !src.width || !src.height) return null;
-<<<<<<< Updated upstream
-    const maxW = 512, maxH = 384;
-    const scale = Math.min(maxW / src.width, maxH / src.height, 1);
-    const w = Math.max(1, Math.round(src.width * scale));
-    const h = Math.max(1, Math.round(src.height * scale));
-    const cv = document.createElement('canvas');
-    cv.width = w; cv.height = h;
-    cv.getContext('2d').drawImage(src, 0, 0, w, h);
-    const dataUrl = cv.toDataURL('image/png');
-    const b64 = dataUrl.split(',')[1] || '';
-    return b64 && b64.length * 0.75 <= 256 * 1024 ? b64 : null;
-  } catch (_) {
-    return null;
-  }
-}
-drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSides(); applyAll(); if (bendcutTab) bendcutTab.invalidate(); } } });
-bendcutTab = initBendcutTab({
-  SM,
-  S,
-  $,
-  getFlip: () => (drawingTab ? drawingTab.flip() : true),
-  captureThumb: captureBendcutThumb,
-  download: downloadText,
-  onQtyChange: (q) => {
-    const cur = S.batch && S.batch.find(x => x.id === S.activeBatchId);
-    if (cur) { cur.qty = q; if (homeView) homeView.render(); }
-=======
     const maxW = 512, maxH = 384, scale = Math.min(maxW / src.width, maxH / src.height, 1);
     const cv = document.createElement('canvas');
     cv.width = Math.max(1, Math.round(src.width * scale));
@@ -2568,29 +1708,12 @@ bendcutTab = initBendcutTab({
       const it = S.batch.find(p => p.id === S.activeBatchId);
       if (it) { it.qty = q; if (homeView) homeView.render(); }
     }
->>>>>>> Stashed changes
   },
 });
 homeView = initHomeView({
   SM,
   Drawing: window.Drawing,
   BendcutExport: window.BendcutExport,
-<<<<<<< Updated upstream
-  THREE,
-  S,
-  $,
-  getFlip: () => (drawingTab ? drawingTab.flip() : true),
-  downloadBlob,
-  onOpenPart: (id, tab) => openBatchPart(id, tab),
-  onQueueFiles: (files, opts) => { if (S.occt) queueStepFiles(files, opts); },
-  onLoadSamples: () => { if (S.occt) loadSampleBatch(); },
-  onRemovePart: (id) => {
-    const wasActive = S.activeBatchId === id;
-    S.batch = S.batch.filter(x => x.id !== id);
-    if (wasActive || !S.batch.length) clearActivePart();
-    updateHomeBtn();
-    homeView.render();
-=======
   THREE, S, $,
   getFlip: () => (drawingTab ? drawingTab.flip() : true),
   downloadBlob,
@@ -2618,33 +1741,11 @@ homeView = initHomeView({
     }
     if (homeView) homeView.render();
     processBatchQueue();
->>>>>>> Stashed changes
   },
   onClearAll: () => {
     S.batch = [];
     clearActivePart();
     updateHomeBtn();
-<<<<<<< Updated upstream
-    homeView.render();
-  },
-  onReplanAll: () => {
-    S.batch.forEach(x => { if (x.u8 || x.mesh) { x.status = 'queued'; x.stale = false; x.progress = 0; x.progressText = 'Queued for re-plan\u2026'; } });
-    homeView.render();
-    processBatchQueue();
-  },
-  onBackToSim: () => { resize(); },
-});
-if ($('homeBtn')) $('homeBtn').onclick = () => {
-  const next = !homeView.isOpen();
-  if (next) S.playing = false;
-  homeView.setOpen(next);
-  if (!next) resize();
-};
-$('aFlip').onclick = () => { if (drawingTab && S.model) drawingTab.toggleFlip(); };
-function selectTab(n) { for (const t of ['Steps', 'Drawing', 'Bendcut', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); if (n === 'Bendcut' && bendcutTab) bendcutTab.show(); }
-['Steps', 'Drawing', 'Bendcut', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
-function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { S.u = clamp(S.steps.length - timelineU(), 0, S.steps.length); renderSteps(); renderTimeline(); applyTimelineU(S.u); applyAll(); updateBar(); } }
-=======
     if (homeView) homeView.render();
   },
   onBackToSim: () => { resize(); S.dirty = true; },
@@ -2670,7 +1771,6 @@ if ($('c3d')) $('c3d').onclick = () => setCam('3d');
 function setUnfold(u) { S.unfold = u; if ($('mFold')) $('mFold').setAttribute('aria-pressed', !u); if ($('mUnfold')) $('mUnfold').setAttribute('aria-pressed', u); S.playing = false; if (S.model) { S.u = clamp(S.steps.length - timelineU(), 0, S.steps.length); renderSteps(); renderTimeline(); applyTimelineU(S.u); applyAll(); updateBar(); } }
 if ($('mFold')) $('mFold').onclick = () => setUnfold(false);
 if ($('mUnfold')) $('mUnfold').onclick = () => setUnfold(true);
->>>>>>> Stashed changes
 $('bPlay').onclick = () => {
   if (!S.model || !S.steps.length) return; const N = S.steps.length;
   if (S.playing) { S.playing = false; updateBar(); return; }
@@ -2678,11 +1778,7 @@ $('bPlay').onclick = () => {
   S.playing = true; updateBar();
 };
 function stepBy(d) {
-<<<<<<< Updated upstream
-  if (!S.model) return; const N = S.steps.length;
-=======
   if (!S.model || !S.steps.length) return; const N = S.steps.length;
->>>>>>> Stashed changes
   if (S.view === 'part') {
     const nextU = clamp(Math.round(timelineU()) + d, 0, N);
     S.playing = false; applyTimelineU(nextU); applyAll(); updateBar();
@@ -2705,36 +1801,18 @@ if ($('speedSel')) $('speedSel').addEventListener('change', e => { S.speed = par
       applyTimelineU(frac * S.steps.length);
       applyAll(); updateBar();
     };
-<<<<<<< Updated upstream
-    tl.addEventListener('pointerdown', ev => {
-      dragging = true;
-      if (tl.setPointerCapture) tl.setPointerCapture(ev.pointerId);
-      scrub(ev);
-    });
-    tl.addEventListener('pointermove', ev => { if (dragging) scrub(ev); });
-    const endDrag = () => { dragging = false; };
-    tl.addEventListener('pointerup', endDrag);
-    tl.addEventListener('pointercancel', endDrag);
-    tl.addEventListener('keydown', ev => {
-      if (!S.model) return;
-=======
     tl.addEventListener('pointerdown', ev => { dragging = true; if (tl.setPointerCapture) tl.setPointerCapture(ev.pointerId); scrub(ev); });
     tl.addEventListener('pointermove', ev => { if (dragging) scrub(ev); });
     const endDrag = () => { dragging = false; };
     tl.addEventListener('pointerup', endDrag); tl.addEventListener('pointercancel', endDrag);
     tl.addEventListener('keydown', ev => {
       if (!S.model || !S.steps.length) return;
->>>>>>> Stashed changes
       if (ev.key === 'Home') { ev.preventDefault(); S.playing = false; applyTimelineU(0); applyAll(); updateBar(); }
       else if (ev.key === 'End') { ev.preventDefault(); S.playing = false; applyTimelineU(S.steps.length); applyAll(); updateBar(); }
     });
   }
 }
-<<<<<<< Updated upstream
-addEventListener('keydown', e => { if (homeView && homeView.isOpen()) return; if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
-=======
 addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
->>>>>>> Stashed changes
 
 /* file input, samples, drag and drop */
 const SAMPLES = [
@@ -2743,26 +1821,10 @@ const SAMPLES = [
   { file: 'samples/SMP_Side.stp', label: 'SMP side (5 bends)' },
   { file: 'samples/ElevatorSupport_InnerBracket.stp', label: 'Elevator support inner bracket' },
   { file: 'samples/GE-26507__Tower_Brace.stp', label: 'GE-26507 Tower Brace (FIRST field part)' },
-<<<<<<< Updated upstream
-  { file: 'samples/118_UB_Rear.stp', label: 'UB rear (11 bends)' }];
-=======
 ];
->>>>>>> Stashed changes
 const DEFAULT_PART = { file: SAMPLES[0].file, name: SAMPLES[0].file.split('/').pop() };
 { const sel = $('sampleSel'); if (sel) { sel.innerHTML = '<option value="">Sample parts\u2026</option>' + SAMPLES.map((x, i) => `<option value="${i}">${x.label}</option>`).join('');
   sel.addEventListener('change', () => { const x = SAMPLES[+sel.value]; sel.value = ''; if (!x || !S.occt) return;
-<<<<<<< Updated upstream
-    if (homeView && homeView.isOpen()) homeView.setOpen(false);
-    setStatus('Loading sample ' + x.label + '\u2026');
-    fetch(x.file).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }).then(buf => openBuffer(new Uint8Array(buf), x.file.split('/').pop())).catch(e => showError('Could not load the sample part (' + e.message + ').')); }); } }
-$('fileIn').addEventListener('change', async e => {
-  const fs = Array.from(e.target.files || []);
-  e.target.value = '';
-  if (fs.length && S.occt) await queueStepFiles(fs, {});
-});
-$('recentSel').addEventListener('change', () => { const r = Recent.get(+$('recentSel').value); $('recentSel').value = ''; if (r && S.occt) { if (homeView && homeView.isOpen()) homeView.setOpen(false); openBuffer(r.data.slice(), r.name, true); } });
-/* drag and drop anywhere on the page */
-=======
     if (homeView && homeView.isOpen()) { homeView.setOpen(false); resize(); }
     setStatus('Loading sample ' + x.label + '\u2026', 5);
     fetch(x.file).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }).then(buf => openBuffer(new Uint8Array(buf), x.file.split('/').pop())).catch(e => showError('Could not load the sample part (' + e.message + ').')); }); } }
@@ -2779,7 +1841,6 @@ $('fileIn').addEventListener('change', async e => {
 });
 $('recentSel').addEventListener('change', () => { const r = Recent.get(+$('recentSel').value); $('recentSel').value = ''; if (r && S.occt) { if (homeView && homeView.isOpen()) { homeView.setOpen(false); resize(); } openBuffer(r.data.slice(), r.name, true); } });
 
->>>>>>> Stashed changes
 let dragN = 0;
 const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
 const dropOff = () => { dragN = 0; $('drop').classList.remove('on'); };
@@ -2789,22 +1850,6 @@ addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault()
 addEventListener('dragend', dropOff);
 addEventListener('drop', async e => {
   if (!hasFiles(e)) return; e.preventDefault(); dropOff();
-<<<<<<< Updated upstream
-  const fs = Array.from(e.dataTransfer.files).filter(x => /\.(step|stp)$/i.test(x.name));
-  if (!fs.length) { showError('That file is not a STEP file. Drop a .step or .stp export of the folded part.'); return; }
-  if (S.occt) await queueStepFiles(fs, {});
-});
-
-async function downloadBlob(name, blob) {
-  try {
-    const dl = window.claude && await window.claude.use('downloads');
-    if (dl) { await dl.save({ filename: name, data: new Uint8Array(await blob.arrayBuffer()) }); return; }
-  } catch (e) { if (e && e.code === 'declined') return; }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-}
-async function downloadText(name, text) {
-  return downloadBlob(name, new Blob([text], { type: 'application/json' }));
-=======
   const fs = Array.from(e.dataTransfer.files || []).filter(x => /\.(step|stp)$/i.test(x.name));
   if (!fs.length) { showError('That file is not a STEP file. Drop a .step or .stp export of the folded part.'); return; }
   if (!S.occt) return;
@@ -2833,7 +1878,6 @@ async function downloadText(name, text, mime = 'application/json') {
   const blob = new Blob([text], { type: mime });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
->>>>>>> Stashed changes
 }
 const libReady = fetch('tools.json', { cache: 'no-cache' }).then(r => r.ok ? r.json() : null).then(lib => {
   if (!lib || !lib.updated || (S.cfg.libUpdated && S.cfg.libUpdated >= lib.updated)) return;

@@ -2,11 +2,7 @@
 /* global importScripts, SM */
 'use strict';
 
-<<<<<<< Updated upstream
-importScripts('./engine.js?v=6');
-=======
 importScripts('./engine.js?v=14');
->>>>>>> Stashed changes
 
 let cachedModel = null;
 let cachedPartKey = null;
