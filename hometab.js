@@ -119,12 +119,15 @@ export function renderIsoThumb(THREE, mesh, model) {
   geo.setIndex(new THREE.BufferAttribute(mesh.idx, 1));
   if (!mesh.nor || !mesh.nor.length) geo.computeVertexNormals();
 
+<<<<<<< Updated upstream
   const group = new THREE.Group();
   if (model && model.up) {
     const up = new THREE.Vector3(...model.up).normalize();
     group.quaternion.setFromUnitVectors(up, new THREE.Vector3(0, 0, 1));
   }
 
+=======
+>>>>>>> Stashed changes
   const partMat = new THREE.MeshStandardMaterial({
     color: 0xd0d4da,
     metalness: 0.15,
@@ -139,14 +142,29 @@ export function renderIsoThumb(THREE, mesh, model) {
 
   const solidMesh = new THREE.Mesh(geo, partMat);
   const lineMesh = new THREE.LineSegments(edgeGeo, edgeMat);
+<<<<<<< Updated upstream
   group.add(solidMesh);
   group.add(lineMesh);
   scene.add(group);
   group.updateMatrixWorld(true);
+=======
+  const grp = new THREE.Group();
+  if (model && model.up) {
+    const up = new THREE.Vector3(...model.up).normalize();
+    grp.quaternion.setFromUnitVectors(up, new THREE.Vector3(0, 0, 1));
+  }
+  grp.add(solidMesh);
+  grp.add(lineMesh);
+  grp.updateMatrixWorld(true);
+>>>>>>> Stashed changes
   const box = new THREE.Box3().setFromObject(solidMesh);
   const ctr = box.getCenter(new THREE.Vector3());
   const sz = box.getSize(new THREE.Vector3());
   const rad = Math.max(sz.x, sz.y, sz.z, 10);
+<<<<<<< Updated upstream
+=======
+  scene.add(grp);
+>>>>>>> Stashed changes
 
   cam.position.set(ctr.x + rad * 1.45, ctr.y - rad * 1.65, ctr.z + rad * 1.25);
   cam.lookAt(ctr);
@@ -154,7 +172,11 @@ export function renderIsoThumb(THREE, mesh, model) {
   rd.render(scene, cam);
   const url = cv.toDataURL('image/png');
 
+<<<<<<< Updated upstream
   scene.remove(group);
+=======
+  scene.remove(grp);
+>>>>>>> Stashed changes
   geo.dispose();
   edgeGeo.dispose();
   partMat.dispose();
@@ -177,7 +199,11 @@ const cleanStem = (name) => String(name || 'Part').replace(/\.(stp|step)$/i, '')
 /* ---------------- Home view controller ---------------- */
 export function initHomeView({
   SM, Drawing, BendcutExport, THREE, S, $,
+<<<<<<< Updated upstream
   getFlip, downloadBlob, onOpenPart, onQueueFiles, onLoadSamples, onRemovePart, onClearAll, onReplanAll, onBackToSim,
+=======
+  getFlip, downloadBlob, onOpenPart, onQueueFiles, onLoadSamples, onRemovePart, onClearAll, onReplanAll, onBackToSim, onQtyChange,
+>>>>>>> Stashed changes
 }) {
   const root = $('homeView');
   const state = {
@@ -233,8 +259,13 @@ export function initHomeView({
     else badgeHtml = '<span class="chip good">Ready to bend</span>';
 
     const bendBadge = item.bendsCount != null ? `<span class="svc-cnt">${item.bendsCount}</span>` : '';
+<<<<<<< Updated upstream
     const punchesText = item.punchesUsed && item.punchesUsed.length ? item.punchesUsed.join(', ') : '&mdash;';
     const diesText = item.diesUsed && item.diesUsed.length ? item.diesUsed.join(', ') : '&mdash;';
+=======
+    const punchesText = item.punchesUsed && item.punchesUsed.length ? item.punchesUsed.join(', ') : '\u2014';
+    const diesText = item.diesUsed && item.diesUsed.length ? item.diesUsed.join(', ') : '\u2014';
+>>>>>>> Stashed changes
     const flatText = item.flatSize ? `${fmtIn(item.flatSize[0], 2)} \u00d7 ${fmtIn(item.flatSize[1], 2)} flat` : '';
     const changeText = item.toolChanges != null
       ? (item.toolChanges === 0 ? 'Single tool setup' : `${item.toolChanges} tool change${item.toolChanges > 1 ? 's' : ''}`)
@@ -304,7 +335,12 @@ export function initHomeView({
     const seenNames = new Set();
     for (const item of ready) {
       const steps = buildStepsForItem(item);
+<<<<<<< Updated upstream
       const fakeS = { cfg: S.cfg, model: item.model, plan: item.plan, steps, name: item.name, mesh0: item.mesh };
+=======
+      const itemCfg = item.stepOverrides ? Object.assign({}, S.cfg, { stepOverrides: item.stepOverrides }) : S.cfg;
+      const fakeS = { cfg: itemCfg, model: item.model, plan: item.plan, steps, name: item.name, mesh0: item.mesh };
+>>>>>>> Stashed changes
       const { spec } = BendcutExport.buildPartSpec({
         SM,
         Drawing,
@@ -315,7 +351,10 @@ export function initHomeView({
           quantity: item.qty || 1,
           flipView: getFlip ? getFlip() : true,
           includeFolded: true,
+<<<<<<< Updated upstream
           thumbnailPngB64: item.thumbUrl && item.thumbUrl.includes(',') ? item.thumbUrl.split(',')[1] : null,
+=======
+>>>>>>> Stashed changes
         },
       });
       const compiled = BendcutExport.compileBendcutPart(spec, { includeToolingNote: true });
@@ -448,6 +487,26 @@ export function initHomeView({
         </aside>
       </div>`;
 
+<<<<<<< Updated upstream
+=======
+    const dropEl = $('homeDrop');
+    if (dropEl) {
+      dropEl.ondragover = (e) => {
+        if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          dropEl.classList.add('over');
+        }
+      };
+      dropEl.ondragleave = () => dropEl.classList.remove('over');
+      dropEl.ondrop = (e) => {
+        e.preventDefault();
+        dropEl.classList.remove('over');
+        const fs = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) => /\.(step|stp)$/i.test(f.name));
+        if (fs.length && onQueueFiles) onQueueFiles(fs, { stayHome: true });
+      };
+    }
+>>>>>>> Stashed changes
     const fi = $('homeFileIn');
     if (fi) {
       fi.onchange = async (e) => {
@@ -480,6 +539,10 @@ export function initHomeView({
         if (!item) return;
         item.qty = Math.max(1, Math.min(9999, Math.round(parseFloat(inp.value) || 1)));
         inp.value = String(item.qty);
+<<<<<<< Updated upstream
+=======
+        if (onQtyChange) onQtyChange(item.id, item.qty);
+>>>>>>> Stashed changes
         render();
       };
     });
@@ -494,14 +557,22 @@ export function initHomeView({
     if ($('homeView')) $('homeView').hidden = !state.open;
     const mainEl = document.querySelector('.main');
     if (mainEl) mainEl.hidden = state.open;
+<<<<<<< Updated upstream
     const btn = $('homeBtn');
     if (btn) btn.setAttribute('aria-pressed', state.open ? 'true' : 'false');
     const ptag = $('ptag');
     if (ptag) ptag.hidden = state.open || !S.name;
+=======
+    const ptag = $('ptag');
+    if (ptag) ptag.hidden = state.open || !S.name;
+    const btn = $('homeBtn');
+    if (btn) btn.setAttribute('aria-pressed', state.open ? 'true' : 'false');
+>>>>>>> Stashed changes
     if (state.open) render();
   }
 
   function updateProgress(item) {
+<<<<<<< Updated upstream
     if (!root || !state.open || !item) return;
     const card = root.querySelector(`.part-card[data-id="${item.id}"]`);
     if (!card) return;
@@ -511,6 +582,17 @@ export function initHomeView({
     if (bar && item.progress != null) bar.value = item.progress;
     const chip = card.querySelector('.chip.flip');
     if (chip && item.progress != null) chip.textContent = `Planning ${item.progress}%`;
+=======
+    if (!state.open || !root || !item) return;
+    const card = root.querySelector(`.part-card[data-id="${CSS.escape(item.id)}"]`);
+    if (!card) { render(); return; }
+    const txt = card.querySelector('.part-prog-txt');
+    const prog = card.querySelector('.part-prog progress');
+    const chip = card.querySelector('.part-title-row .chip');
+    if (txt) txt.textContent = item.progressText || 'Planning\u2026';
+    if (prog) prog.value = item.progress || 0;
+    if (chip && item.status === 'processing') chip.textContent = `Planning ${item.progress || 0}%`;
+>>>>>>> Stashed changes
   }
 
   return {

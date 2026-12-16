@@ -85,8 +85,13 @@ SM.defaultConfig = () => ({
   ],
   gooseRelief: 'auto',   // 'auto' = either way round, whichever keeps folded flanges off the back gauge; or 'front' / 'back'
   // tooling segments on hand (inches): the dies and the 30 deg punch (two 2" pieces each); other punches list their own
+<<<<<<< Updated upstream
   segments: [1, 2, 2, 4, 8, 16], plannedSegments: [1.25, 1.5, 1.75], usePlanned: false, stackGapMax: 0.38, stackShortMax: 0.38,   // until the 1.25/1.5/1.75 in pieces arrive: then 0.25 gap and 0.125 per end (0.25 total)
   machine: { fingerWidth: 50.8, fingerBody: 76.2, fingerFoot: 25.4, fingerBelow: 9.525, slotW: 31.78, slotD: 29.2, fingerCount: 2, tonLimit: 25, bedLength: 33 * 25.4, rMin: 0, rMax: 4.8 * 25.4, fingerDieGap: 0, fingerLift: 0.254, gaugeMargin: 6.35, tableHalf: 30, baseH: 30.23, slotHalf: 6.92, slotDepth: 13.34, bedHalf: 420.29, fingerHeight: 9.525, strokeLimit: 4 * 25.4, daylight: 9 * 25.4 },
+=======
+  segments: [1, 2, 2, 4, 8, 16], plannedSegments: [1.25, 1.5, 1.75], usePlanned: false, stackGapMax: 0.25, stackShortMax: 0.375,
+  machine: { fingerWidth: 50.8, fingerBody: 76.2, fingerFoot: 25.4, fingerBelow: 9.525, slotW: 31.78, slotD: 29.2, fingerCount: 2, tonLimit: 25, bedLength: 33 * 25.4, rMin: 0, rMax: 4.8 * 25.4, fingerDieGap: 0, gaugeMargin: 6.35, tableHalf: 30, baseH: 30.23, slotHalf: 6.92, slotDepth: 13.34, bedHalf: 420.29, fingerHeight: 9.525, strokeLimit: 4 * 25.4, daylight: 9 * 25.4 },
+>>>>>>> Stashed changes
 });
 
 /* =====================================================================
@@ -828,7 +833,7 @@ SM.toolStacks = function (cfg, bendLen, pool) {
   const seen = new Map();
   // shop practice: pieces may be spread with a gap (up to stackGapMax each) to reach an odd length, and the stack may stop a little
   // short of the bend ends (stackShortMax in total, i.e. about 1/8 in of unpunched flange at each side works fine)
-  const gapMax = (cfg.stackGapMax != null ? cfg.stackGapMax : 0.38) * 25.4, shortMax = (cfg.stackShortMax != null ? cfg.stackShortMax : 0.38) * 25.4;
+  const gapMax = (cfg.stackGapMax != null ? cfg.stackGapMax : 0.25) * 25.4, shortMax = (cfg.stackShortMax != null ? cfg.stackShortMax : 0.375) * 25.4;
   const cnt = new Array(kinds.length).fill(0);
   const memoKey = Math.round(bendLen * 10) + '|' + pool.join(',') + '|' + gapMax + '|' + shortMax;
   SM._stkMemo = SM._stkMemo || new Map(); if (SM._stkMemo.has(memoKey)) return SM._stkMemo.get(memoKey);
@@ -851,7 +856,7 @@ SM.toolStacks = function (cfg, bendLen, pool) {
   if (SM._stkMemo.size > 2000) SM._stkMemo.clear(); SM._stkMemo.set(memoKey, res); return res;
 };
 SM.toolStack = function (cfg, bendLen, pool) { const l = SM.toolStacks(cfg, bendLen, pool); return l.length ? { length: l[0].length, parts: l[0].parts, gap: l[0].gap } : null; };
-SM.shortMax = cfg => (cfg.stackShortMax != null ? cfg.stackShortMax : 0.38) * 25.4;
+SM.shortMax = cfg => (cfg.stackShortMax != null ? cfg.stackShortMax : 0.375) * 25.4;
 
 SM.uniqueGeom = function (m) {
   if (m._uniq) return m._uniq;
@@ -981,19 +986,6 @@ SM.toolBlocks = function (cfg, lens, pool) {
    the same with the handles taken off for that bend (plain 1/4-20 button head cap screws clamp the punches; the step card says so);
    then the other dies in the library (a different V changes the inside radius, so the step card says so). */
 SM.evaluateBend = function (m, cfg, g, formed, opts) {
-  // a punch or die the operator picked for this bend on the Steps tab (cfg.bendTools[group id]) wins over the automatic choice
-  const bt = cfg.bendTools && cfg.bendTools[g.id];
-  if (bt && !cfg._bt && (bt.punch || bt.die || bt.pstack || bt.dstack)) {
-    const c2 = Object.assign({}, cfg, { _bt: true });
-    if (bt.punch && cfg.punches.some(p => p.id === bt.punch)) c2.forcePunch = bt.punch;
-    if (bt.die && cfg.dies.some(d => d.id === bt.die)) c2.forceDie = bt.die;
-    // punch or die stack picked on the Steps tab: used as is (the planner's own stack sharing does not apply to this bend)
-    const ok = st => st && Array.isArray(st.parts) && st.parts.length && st.length > 0;
-    let o2 = opts;
-    if (ok(bt.pstack) || ok(bt.dstack)) o2 = Object.assign({}, opts, { stack: null, dieStack: null, punchStack: null, base: null, userP: ok(bt.pstack) ? bt.pstack : null, userD: ok(bt.dstack) ? bt.dstack : null });
-    const r = SM.evaluateBend(m, c2, g, formed, o2); r.userPunch = c2.forcePunch === bt.punch && !!bt.punch; r.userDie = c2.forceDie === bt.die && !!bt.die;
-    r.userPStack = !!(o2 && o2.userP); r.userDStack = !!(o2 && o2.userD); return r;
-  }
   const r = SM.evaluateStacks(m, cfg, g, formed, opts);
   if (r.ok) return r;
   const why = o => (o.reasons || []).concat(o.hitInfo ? [o.hitInfo.what] : []).some(x => /clamp handle/.test(x));
@@ -1001,7 +993,7 @@ SM.evaluateBend = function (m, cfg, g, formed, opts) {
     const c2 = Object.assign({}, cfg, { machine: Object.assign({}, cfg.machine, { handlesOff: true }) }), r2 = SM.evaluateStacks(m, c2, g, formed, opts);
     if (r2.ok) { r2.handlesOff = true; r2.best.handlesOff = true; r2.best.layoutPen = (r2.best.layoutPen || 0) + 4; return r2; }
   }
-  if (!cfg.forceDie && !cfg._dieTry && !(opts && (opts.stack || opts.dieStack || opts.punchStack || opts.userP || opts.userD))) for (const d of cfg.dies) {
+  if (!cfg.forceDie && !cfg._dieTry && !(opts && (opts.stack || opts.dieStack || opts.punchStack))) for (const d of cfg.dies) {
     if (r.die && d.id === r.die.id) continue;
     const c2 = Object.assign({}, cfg, { forceDie: d.id, _dieTry: true }), r2 = SM.evaluateBend(m, c2, g, formed, opts);
     if (r2.ok) { r2.dieFallback = { from: r.die, to: d }; r2.best.layoutPen = (r2.best.layoutPen || 0) + 10; return r2; }
@@ -1010,7 +1002,11 @@ SM.evaluateBend = function (m, cfg, g, formed, opts) {
 };
 SM.evaluateStacks = function (m, cfg, g, formed, opts) {
   const ov = cfg.stepOverrides && cfg.stepOverrides[g.id];
+<<<<<<< Updated upstream
   if (ov && Array.isArray(ov.stack) && ov.stack.length && !(opts && (opts.stack || opts.dieStack || opts.punchStack || opts.userP || opts.userD))) {
+=======
+  if (ov && Array.isArray(ov.stack) && ov.stack.length && !(opts && (opts.stack || opts.dieStack || opts.punchStack))) {
+>>>>>>> Stashed changes
     const fLen = ov.stack.reduce((a, b) => a + b, 0) * 25.4;
     const fGap = ov.stack.length > 1 ? Math.max(0, +(ov.gap || 0)) : 0;
     const rov = SM.evaluateBend0(m, cfg, g, formed, Object.assign({}, opts, { stack: { length: fLen, parts: ov.stack.slice(), gap: fGap } }));
@@ -1018,7 +1014,11 @@ SM.evaluateStacks = function (m, cfg, g, formed, opts) {
     return rov;
   }
   const r = SM.evaluateBend0(m, cfg, g, formed, opts);
+<<<<<<< Updated upstream
   if (r.ok || (opts && (opts.stack || opts.dieStack || opts.punchStack || opts.userP || opts.userD)) || !r.span) return r;
+=======
+  if (r.ok || (opts && (opts.stack || opts.dieStack || opts.punchStack)) || !r.span) return r;
+>>>>>>> Stashed changes
   // If both flips already failed die-minimum leg lengths (or tonnage), another stack on the same die cannot help.
   if (r._bothFailedCommons) return r;
   // the preferred (fewest pieces) stack does not work here: try the next ones, e.g. a shorter stack that does not overhang into the part
@@ -1189,14 +1189,9 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   let stack = natural, dieStackF = null;
   if (!forced && natural && opts.dieStack && opts.dieStack.length > natural.length + 0.01) dieStackF = opts.dieStack;
   if (!forced && natural && opts.punchStack && opts.punchStack.length > natural.length + 0.01) { stack = opts.punchStack; dieStackF = natural; out.punchWide = true; }
-  if (opts.userP || opts.userD) {   // the operator's own stacks; the die stack stays the automatic one unless picked too
-    const same = (a, b) => a && b && a.parts.join('+') === b.parts.join('+') && Math.abs((a.gap || 0) - (b.gap || 0)) < 1e-6;
-    stack = opts.userP || natural; const ds = opts.userD || natural;
-    dieStackF = ds && !same(ds, stack) ? ds : null;
-  }
   out.stack = stack; out.forcedStack = !!forced; out.dieStack = dieStackF || null;
   const clusterLens = commons[0].clusters.map(q => q[1] - q[0]);
-  const splitSet = !forced && !dieStackF && !opts.userP && !opts.userD && commons[0].clusters.length >= 2 && commons[0].clusters.length <= 3 ? SM.toolBlocks(cfg, clusterLens, pool) : null;
+  const splitSet = !forced && !dieStackF && commons[0].clusters.length >= 2 && commons[0].clusters.length <= 3 ? SM.toolBlocks(cfg, clusterLens, pool) : null;
   if ((!stack || stack.length > mach.bedLength + 1) && !splitSet) { out.best = { flip: 0, reasons: ['no combination of your tool segments covers a ' + (span / 25.4).toFixed(2) + '" bend'], soft: [], punch: cfg.punches[0] }; return out; }
   const hl = stack ? stack.length / 2 : 0;
   // Tool layouts. shift: the stack/blocks may be centred on the bend or slid so the extra length sticks out one side only.
@@ -1798,7 +1793,11 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
       if (!bf || (!bf.zo && bf.R - foot < die.width / 2 - 0.5)) { res[orient] = null; continue; }
       const toe = orient === 'toe';
       const R = bf.R, Rr = bf.Rr, fr = bf.fr, ci = bf.ci;
+<<<<<<< Updated upstream
       const zo = toe ? (R < die.width / 2 ? below + (mach.fingerLift != null ? mach.fingerLift : 0.254) : (below + t) / 2) : 0;   // over the die: 0.010 in clear of the die top
+=======
+      const zo = toe ? (R < die.width / 2 ? below : (below + t) / 2) : 0;
+>>>>>>> Stashed changes
       let dieHit = false, punHit = false;
       const checkDie = Rr + body >= dY0 && Rr - foot <= dY1;
       const checkPun = Rr + body >= pY0 && Rr - foot <= pY1;
@@ -1927,14 +1926,17 @@ SM.gaugeCheck = function (m, cfg, g, formed, b, die, orient, sol) {
   } }
   const R0 = sol.R, fingers = sol.fingers;
   if (!fingers.length) return null;
+<<<<<<< Updated upstream
   let minFx = -130, maxFx = 130;
   for (let f = 0; f < fingers.length; f++) { if (fingers[f] - half < minFx) minFx = fingers[f] - half; if (fingers[f] + half > maxFx) maxFx = fingers[f] + half; }
   const zLo = Math.min(-below, -20 - zo), zHi = Math.max(fh, 30 - zo);
+=======
+  let minFx = 1e18, maxFx = -1e18;
+  for (let f = 0; f < fingers.length; f++) { if (fingers[f] - half < minFx) minFx = fingers[f] - half; if (fingers[f] + half > maxFx) maxFx = fingers[f] + half; }
+>>>>>>> Stashed changes
   const out = { orient: toe ? 'toe' : 'riser', R0, fingers, hit: false };
   // Ratha finger in its own frame (riser face at y = Rr, ledge top at z = 0): 3 in body behind the riser with a fork and 5/16 pin at the back
   const need = (x, y, z, Rr, fx) => {
-    // gauge bar the fingers hang from (260 mm wide, 26 mm deep, standing at the back of the fingers; it does not drop with the lower edge)
-    if (Math.abs(x) < 130 && y > Rr - off + body - 0.5 && y < Rr - off + body + 26 && z + zo > -20 && z + zo < 30) return { r: y - body + off + margin, d: y - (Rr - off + body) };
     const dx = x - fx; if (Math.abs(dx) >= half) return null;
     if (y > Rr + 0.5 && y < Rr + body && z > -below && z < fh) {
       if (y > Rr + body - sd && Math.abs(dx) < sw) return null;                  // inside the fork slot
@@ -1949,7 +1951,11 @@ SM.gaugeCheck = function (m, cfg, g, formed, b, die, orient, sol) {
     for (let e = 0; e < E.length; e += 2) {
       const a = E[e], c = E[e + 1];
       if ((bx[a] <= minFx && bx[c] <= minFx) || (bx[a] >= maxFx && bx[c] >= maxFx)) continue;
+<<<<<<< Updated upstream
       if (Math.max(by[a], by[c]) <= Rr - foot || Math.min(bz[a], bz[c]) >= zHi || Math.max(bz[a], bz[c]) <= zLo) continue;
+=======
+      if (Math.max(by[a], by[c]) <= Rr - foot || Math.min(bz[a], bz[c]) >= fh || Math.max(bz[a], bz[c]) <= -below) continue;
+>>>>>>> Stashed changes
       const ax = bx[a], ay = by[a], az = bz[a], dx = bx[c] - ax, dy = by[c] - ay, dz = bz[c] - az, len = Math.hypot(dx, dy, dz), n = Math.max(1, Math.ceil(len / 1.5));
       for (let i = 0; i <= n; i++) {
         const u = i / n, x = ax + dx * u, y = ay + dy * u, z = az + dz * u;
@@ -1968,9 +1974,6 @@ SM.gaugeCheck = function (m, cfg, g, formed, b, die, orient, sol) {
     if (mx < -1e17) break; R1 = mx;
   }
   R1 = Math.ceil(R1 / 0.254) * 0.254;   // round up to 0.01 in
-  // how far the gauge must have moved back by each point of the stroke (margin included): the step card's move speed is checked against it
-  const needAt = hitAt.map((h, k) => { if (!h) return 0; load(k); let Rk = R0; for (let it = 0; it < 6; it++) { const r = probe(Rk); if (!r.hit || r.max <= Rk + 1e-3) break; Rk = r.max; } return Math.max(0, Rk - R0); });
-  out.needAt = needAt;
   return Object.assign(out, { hit: true, pFirst: first / (N - 1), pStart: Math.max(0, (first - 1) / (N - 1)), R1, delta: R1 - R0, depth, exceeds: R1 > mach.rMax, angleStart: Math.max(0, (first - 1) / (N - 1)) * g.theta * R2D });
 };
 /* Try the finger both ways up and keep the better one.  Returns the step's eval (with the chosen position written into best) and its gauge result. */
@@ -2000,6 +2003,7 @@ SM.gaugeSelect = function (m, cfg, step) {
   let A = fo.riser ? SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'riser', fo.riser) : null;
   if (A && A.hit) { const [s2, r2] = relocate('riser', fo.riser, A); if (s2 !== fo.riser) { fo.riser = s2; A = r2; } }
   let pick = A, alt = null;
+<<<<<<< Updated upstream
   // upper or lower edge picked by the operator for this bend on the Steps tab
   const want = (ov && (ov.fingerPos === 'toe' || ov.fingerPos === 'riser')) ? ov.fingerPos : (cfg.bendTools && cfg.bendTools[g.id] && cfg.bendTools[g.id].finger);
   let fingerMiss = false;
@@ -2011,6 +2015,16 @@ SM.gaugeSelect = function (m, cfg, step) {
     else if (want === 'toe') alt = A;
   }
   if ((!want || fingerMiss) && (!A || A.hit)) {
+=======
+  if (ov && ov.fingerPos === 'toe' && fo.toe) {
+    let B = SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe);
+    if (B && B.hit) { const [s2, r2] = relocate('toe', fo.toe, B); if (s2 !== fo.toe) { fo.toe = s2; B = r2; } }
+    pick = B; alt = A;
+  } else if (ov && ov.fingerPos === 'riser' && fo.riser) {
+    pick = A;
+    if (fo.toe) alt = SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe);
+  } else if (!A || A.hit) {
+>>>>>>> Stashed changes
     let B = fo.toe ? SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe) : null;
     if (B && B.hit) { const [s2, r2] = relocate('toe', fo.toe, B); if (s2 !== fo.toe) { fo.toe = s2; B = r2; } }
     // shop rule: a flange long enough to reach the upper edge registers there; the lower (extended) edge is for short flanges
@@ -2019,7 +2033,11 @@ SM.gaugeSelect = function (m, cfg, step) {
   if (!pick) return { eval: e, gauge: null };
   const sol = pick.orient === 'toe' ? fo.toe : fo.riser;
   const cands = sol.cands && sol.cands.length ? [Math.min(...sol.cands), Math.max(...sol.cands)] : null;
+<<<<<<< Updated upstream
   const ev = Object.assign({}, e, { best: Object.assign({}, b, { R: sol.R, backLeg: sol.R, fingers: sol.fingers, fingerZ: sol.z || 0, fingerPos: pick.orient === 'toe' ? 'toe' : undefined, fingersMoved: !!sol.moved, fingersLevel: !!sol.level, userFinger: !!want && !fingerMiss, fingerMiss: fingerMiss ? want : null, hasRiser: !!fo.riser, hasToe: !!fo.toe, fingerOffset: shiftMm, fingerCands: cands }) });
+=======
+  const ev = Object.assign({}, e, { best: Object.assign({}, b, { R: sol.R, backLeg: sol.R, fingers: sol.fingers, fingerZ: sol.z || 0, fingerPos: pick.orient === 'toe' ? 'toe' : undefined, fingersMoved: !!sol.moved, fingersLevel: !!sol.level, hasRiser: !!fo.riser, hasToe: !!fo.toe, fingerOffset: shiftMm, fingerCands: cands }) });
+>>>>>>> Stashed changes
   const gauge = pick.hit ? Object.assign({}, pick, { alt: alt && alt.hit ? { orient: alt.orient, delta: alt.delta, pFirst: alt.pFirst } : (alt ? { orient: alt.orient, delta: 0, clear: true } : null) }) : null;
   return { eval: ev, gauge };
 };

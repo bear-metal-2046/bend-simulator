@@ -202,7 +202,15 @@ export function initBendcutTab({ SM, S, $, getFlip, captureThumb, download, onQt
       if (!pane.hidden) render();
     },
     setQuantity(q) {
+<<<<<<< Updated upstream
       opts.quantity = Number.isFinite(Number(q)) && Number(q) >= 1 ? Math.round(Number(q)) : 1;
+=======
+      const n = Math.max(1, parseInt(q, 10) || 1);
+      if (opts.quantity === n) return;
+      opts.quantity = n;
+      const el = $('bcQty');
+      if (el && el.value !== String(n)) el.value = String(n);
+>>>>>>> Stashed changes
       dirty = true;
       lastBuild = null;
       if (!pane.hidden) render();
