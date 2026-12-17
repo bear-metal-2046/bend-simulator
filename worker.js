@@ -2,7 +2,7 @@
 /* global importScripts, occtimportjs, SM */
 'use strict';
 
-importScripts('./occt-import-js.js', './engine.js?v=17');
+importScripts('./occt-import-js.js', './engine.js?v=18');
 
 let occtPromise = null;
 let cachedModel = null;

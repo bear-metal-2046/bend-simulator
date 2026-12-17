@@ -1213,7 +1213,17 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
       [0, 'left', 'right'].forEach(sh => { if (sh && slack < 1) return; const off = !sh ? 0 : (sh === 'left' ? 1 : -1) * slack / 2, tc = cm.xc + off;
         const pref = !!prefSide && sh === prefSide, demote = !!prefSide && !sh;
         const base = { kind: 'single', shift: sh || null, toolOff: off, slack, intervals: [[tc - hl, tc + hl]], blocks: [{ c: off, len: stack.length }], pen: pref ? 0 : demote ? 1 : sh ? SHIFT_PEN : 0, pref, demote };
-        if (!dieStackF) { L.push(base); return; }
+        if (!dieStackF) {
+          L.push(base);
+          if (slack >= 1) {
+            [0, 'left', 'right'].forEach(dw => {
+              if ((dw || null) === (sh || null)) return;
+              const doff = !dw ? 0 : (dw === 'left' ? 1 : -1) * slack / 2, dc = cm.xc + doff;
+              L.push(Object.assign({}, base, { dieIntervals: [[dc - hl, dc + hl]], dieBlocks: [{ c: doff, len: stack.length }], dieAlign: dw || 'centre', pen: base.pen + SHIFT_PEN + 0.5 }));
+            });
+          }
+          return;
+        }
         const dl = dieStackF.length, dh = dl / 2, seen = [];   // die centred on the punch or on the bend, or lined up with an end of the punch or of the bend; it must sit under the whole bend
         [['centre', tc], ['centre', cm.xc], ['left', tc - hl + dh], ['right', tc + hl - dh], ['left', cm.xlo + dh], ['right', cm.xhi - dh]].forEach(([dw, dc], i) => {
           if (dc - dh > cm.xlo + SM.shortMax(cfg) / 2 + 0.5 || dc + dh < cm.xhi - SM.shortMax(cfg) / 2 - 0.5 || seen.some(x => Math.abs(x - dc) < 0.5)) return; seen.push(dc);
@@ -1438,18 +1448,19 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
       };
       if (si === 0) {
         const cls = op.clusters && op.clusters.length ? op.clusters : [[op.xlo, op.xhi]], inBend = x => cls.some(q => x > q[0] - 0.5 && x < q[1] + 0.5);
-        const under = (x, y, z) => Math.abs(y) < 0.6 && z > -1 && z < m.t + 1 && inTool(x) && !inBend(x);
-        const uKey = geomKey + '|' + op.flip, uzHi = m.t + 1;
+        const uzLo = m.t * 0.35, uzHi = m.t + 1;
+        const under = (x, y, z) => Math.abs(y) < 0.6 && z > uzLo && z < uzHi && inTool(x) && !inBend(x);
+        const uKey = geomKey + '|' + op.flip;
         let ud = pc.underData.get(uKey);
         if (!ud) {
           const uv = [], ue = [];
-          for (let ui = 0; ui < nU; ui++) { const v = uV[ui]; if (Math.abs(Y[v]) < 0.6 && Z[v] > -1 && Z[v] < uzHi) uv.push(v); }
+          for (let ui = 0; ui < nU; ui++) { const v = uV[ui]; if (Math.abs(Y[v]) < 0.6 && Z[v] > uzLo && Z[v] < uzHi) uv.push(v); }
           for (let kk = 0; kk < uLE.length; kk++) {
             const k = uLE[kk], a = E[k], c = E[k + 1];
             const ya = Y[a], yc2 = Y[c], za = Z[a], zc2 = Z[c];
-            if ((za <= -1 && zc2 <= -1) || (za >= uzHi && zc2 >= uzHi) || (ya <= -0.6 && yc2 <= -0.6) || (ya >= 0.6 && yc2 >= 0.6)) continue;
+            if ((za <= uzLo && zc2 <= uzLo) || (za >= uzHi && zc2 >= uzHi) || (ya <= -0.6 && yc2 <= -0.6) || (ya >= 0.6 && yc2 >= 0.6)) continue;
             const xa = X[a], dx = X[c] - xa, dy = yc2 - ya, dz = zc2 - za;
-            if (clipSegAABB(xa, ya, za, dx, dy, dz, -1e9, 1e9, -0.6 - 1e-5, 0.6 + 1e-5, -1 - 1e-5, uzHi + 1e-5)) ue.push(k);
+            if (clipSegAABB(xa, ya, za, dx, dy, dz, -1e9, 1e9, -0.6 - 1e-5, 0.6 + 1e-5, uzLo - 1e-5, uzHi + 1e-5)) ue.push(k);
           }
           ud = { uv: Int32Array.from(uv), ue: Int32Array.from(ue) };
           pc.underData.set(uKey, ud);

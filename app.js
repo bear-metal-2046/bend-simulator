@@ -5,10 +5,10 @@ import { RenderPass } from './addons/postprocessing/RenderPass.js';
 import { GTAOPass } from './addons/postprocessing/GTAOPass.js';
 import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
-import { initDrawingTab } from './drawtab.js?v=17';
-import { initBendcutTab } from './bendcuttab.js?v=17';
-import { initHomeView, renderIsoThumb } from './hometab.js?v=17';
-import { renderInventory, applyLibrary } from './inventory.js?v=17';
+import { initDrawingTab } from './drawtab.js?v=18';
+import { initBendcutTab } from './bendcuttab.js?v=18';
+import { initHomeView, renderIsoThumb } from './hometab.js?v=18';
+import { renderInventory, applyLibrary } from './inventory.js?v=18';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -158,7 +158,7 @@ const EvalPool = (() => {
     try {
       const nW = maxW();
       pool = Array.from({ length: nW }, () => {
-        const w = new Worker('./eval-worker.js?v=17');
+        const w = new Worker('./eval-worker.js?v=18');
         const pending = new Map();
         w.onmessage = (ev) => {
           const msg = ev.data || {}, j = pending.get(msg.id);
@@ -282,7 +282,7 @@ const SimWorker = (() => {
   const pending = new Map();
   function ensure() {
     if (w) return w;
-    w = new Worker('./worker.js?v=17');
+    w = new Worker('./worker.js?v=18');
     w.onmessage = (ev) => {
       const msg = ev.data || {};
       const job = pending.get(msg.id);
@@ -1474,6 +1474,7 @@ function stepHTML(st, label) {
   else if (st.i > 0 && !S.unfold) chips.push('<span class="chip good">Same tools as the last bend</span>');
   if (b.handleDownWarn && !S.cfg.machine.handlesDown) chips.push('<span class="chip warn">Keep the punch clamp handles turned up: turned down they would hit the part</span>');
   if (st.ev.dieStack) chips.push(st.ev.punchWide ? '<span class="chip flip">Wider punch stays in; shorter die under this bend</span>' : '<span class="chip flip">Wider die stays in; shorter punch for this bend</span>');
+  else if (b.dieBlocks && b.dieBlocks.length && b.toolBlocks && b.toolBlocks.length && Math.abs(b.dieBlocks[0].c - b.toolBlocks[0].c) > 0.5) chips.push(`<span class="chip flip">Offset punch &amp; die (${(Math.abs(b.dieBlocks[0].c - b.toolBlocks[0].c) / IN).toFixed(2)}")</span>`);
   if (st.reuseStack) chips.push('<span class="chip flip">Uses the longer stack already in the brake</span>');
   if (b.shift) chips.push(`<span class="chip flip">Slide part to the ${b.shift} end of the tools${b.layout && b.layout.pref ? ' (bent flange clears the die)' : ''}</span>`);
   chips.push(b.fingerPos === 'toe' ? '<span class="chip flip">Short flange: use the gauge\u2019s lower edge</span>' : '<span class="chip">Flange reaches the gauge\u2019s upper edge: use it</span>');
