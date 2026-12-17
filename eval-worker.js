@@ -2,7 +2,7 @@
 /* global importScripts, SM */
 'use strict';
 
-importScripts('./engine.js?v=14');
+importScripts('./engine.js?v=17');
 
 let cachedModel = null;
 let cachedPartKey = null;

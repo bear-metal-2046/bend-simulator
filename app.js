@@ -5,10 +5,10 @@ import { RenderPass } from './addons/postprocessing/RenderPass.js';
 import { GTAOPass } from './addons/postprocessing/GTAOPass.js';
 import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
-import { initDrawingTab } from './drawtab.js?v=14';
-import { initBendcutTab } from './bendcuttab.js?v=14';
-import { initHomeView, renderIsoThumb } from './hometab.js?v=14';
-import { renderInventory, applyLibrary } from './inventory.js?v=14';
+import { initDrawingTab } from './drawtab.js?v=17';
+import { initBendcutTab } from './bendcuttab.js?v=17';
+import { initHomeView, renderIsoThumb } from './hometab.js?v=17';
+import { renderInventory, applyLibrary } from './inventory.js?v=17';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -158,7 +158,7 @@ const EvalPool = (() => {
     try {
       const nW = maxW();
       pool = Array.from({ length: nW }, () => {
-        const w = new Worker('./eval-worker.js?v=14');
+        const w = new Worker('./eval-worker.js?v=17');
         const pending = new Map();
         w.onmessage = (ev) => {
           const msg = ev.data || {}, j = pending.get(msg.id);
@@ -282,7 +282,7 @@ const SimWorker = (() => {
   const pending = new Map();
   function ensure() {
     if (w) return w;
-    w = new Worker('./worker.js?v=14');
+    w = new Worker('./worker.js?v=17');
     w.onmessage = (ev) => {
       const msg = ev.data || {};
       const job = pending.get(msg.id);
@@ -502,6 +502,7 @@ function writeStepOverride(gid, patch) {
   const prev = Object.assign({}, cur[gid] || {}, patch || {});
   if (prev.stack === null) delete prev.stack;
   if (prev.fingerPos === null || prev.fingerPos === 'auto') delete prev.fingerPos;
+  if (prev.flip === null || prev.flip === 'auto') delete prev.flip;
   if (!prev.fingerOffset) delete prev.fingerOffset;
   if (Object.keys(prev).length) cur[gid] = prev; else delete cur[gid];
   if (Object.keys(cur).length) all[pk] = cur; else delete all[pk];
@@ -1478,6 +1479,7 @@ function stepHTML(st, label) {
   chips.push(b.fingerPos === 'toe' ? '<span class="chip flip">Short flange: use the gauge\u2019s lower edge</span>' : '<span class="chip">Flange reaches the gauge\u2019s upper edge: use it</span>');
   if (st.gauge) chips.push('<span class="chip warn">Retract back gauge</span>');
   if (b.angledContact) chips.push('<span class="chip warn">The gauge touches a sloped flange: the length can be off, so measure it after this bend</span>');
+  if (b.curvedContact) chips.push('<span class="chip warn">The back gauge touches a curved or corner edge: square carefully or use Gauge side to flip</span>');
   if (ev.ok && !b.soft.length) chips.push('<span class="chip good">Clears tools</span>');
   const dep = b.depth ? `${inch(-b.depth)} below die shoulders` : '\u2014';
   const notes = [];
@@ -1489,13 +1491,17 @@ function stepHTML(st, label) {
   const partOv = readPartOverrides()[st.gid] || {};
   const ovOff = Number(partOv.fingerOffset || b.fingerOffset || 0);
   const ovPos = partOv.fingerPos || 'auto';
+  const ovFlip = (partOv.flip === 0 || partOv.flip === 1) ? partOv.flip : 'auto';
+  const fi = ev.flipInfo || {};
+  const flipLbl = fl => { const r = fi[fl] && fi[fl].R; return r ? `${fl + 1} (${(r / IN).toFixed(2)}")` : `Side ${fl + 1}`; };
   const curStackParts = ev.stack && !ev.stack.split ? ev.stack.parts : null;
   const ovStackStr = partOv.stack ? partOv.stack.join('+') : '';
   const altList = (ev.altStacks || []).slice();
   if (ovStackStr && !altList.some(a => a.join('+') === ovStackStr)) altList.unshift(partOv.stack);
-  const showOvr = !S.unfold && (ev.ok || ev.forcedOverrideStack);
+  const showOvr = !S.unfold && (ev.ok || ev.forcedOverrideStack || ev.forcedFlip != null);
   const ovrHtml = showOvr ? `<div class="step-ovr" data-gid="${st.gid}">
     <div class="step-ovr-row"><label>Tool stack</label><select class="ov-stack" data-gid="${st.gid}"><option value="">Auto${curStackParts && !ovStackStr ? ' (' + curStackParts.map(x => x + '"').join('+') + ')' : ''}</option>${altList.map(ps => `<option value="${ps.join(',')}"${ovStackStr === ps.join('+') ? ' selected' : ''}>${ps.map(x => x + '"').join(' + ')} = ${ps.reduce((a, b) => a + b, 0).toFixed(2).replace(/\.?0+$/, '')}"</option>`).join('')}</select></div>
+    <div class="step-ovr-row"><label>Gauge side</label><div class="mini-seg" role="group" aria-label="Gauge side override"><button type="button" class="ov-flip" data-gid="${st.gid}" data-flip="auto" aria-pressed="${ovFlip === 'auto'}">Auto</button><button type="button" class="ov-flip" data-gid="${st.gid}" data-flip="0" aria-pressed="${ovFlip === 0}">${flipLbl(0)}</button><button type="button" class="ov-flip" data-gid="${st.gid}" data-flip="1" aria-pressed="${ovFlip === 1}">${flipLbl(1)}</button></div></div>
     <div class="step-ovr-row"><label>Finger edge</label><div class="mini-seg" role="group" aria-label="Finger edge override"><button type="button" class="ov-pos" data-gid="${st.gid}" data-pos="auto" aria-pressed="${ovPos === 'auto'}">Auto</button><button type="button" class="ov-pos" data-gid="${st.gid}" data-pos="riser" aria-pressed="${ovPos === 'riser'}"${b.hasRiser === false ? ' disabled' : ''}>Top</button><button type="button" class="ov-pos" data-gid="${st.gid}" data-pos="toe" aria-pressed="${ovPos === 'toe'}"${b.hasToe === false ? ' disabled' : ''}>Bottom</button></div></div>
     <div class="step-ovr-row"><label>Finger slide</label><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="-6.35" title="Slide fingers -0.25 in">\u22120.25"</button><span class="step-ovr-val">${ovOff ? ((ovOff > 0 ? '+' : '') + (ovOff / IN).toFixed(2) + '"') : '0.00"'}</span><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="6.35" title="Slide fingers +0.25 in">+0.25"</button>${ovOff ? `<button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="0">Reset</button>` : ''}</div>
   </div>` : '';
@@ -1544,6 +1550,10 @@ function renderSteps() {
   el.querySelectorAll('.ov-stack').forEach(sel => sel.addEventListener('change', async () => {
     const gid = +sel.dataset.gid, val = sel.value ? sel.value.split(',').map(Number) : null;
     writeStepOverride(gid, { stack: val }); toolsKey = ''; await recompute(false);
+  }));
+  el.querySelectorAll('.ov-flip').forEach(btn => btn.addEventListener('click', async () => {
+    const gid = +btn.dataset.gid, fl = btn.dataset.flip;
+    writeStepOverride(gid, { flip: fl === 'auto' ? null : Number(fl) }); toolsKey = ''; await recompute(false);
   }));
   el.querySelectorAll('.ov-pos').forEach(btn => btn.addEventListener('click', async () => {
     const gid = +btn.dataset.gid, pos = btn.dataset.pos;

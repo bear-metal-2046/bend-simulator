@@ -214,6 +214,24 @@ SM.analyze = function (mesh, cfg) {
         pairs.push({ I: f, O, t }); pairedO.add(O.id); pairedI.add(f.id); break;
       }
     }
+    // symmetric fallback: inner bend faces left without an outer partner (e.g., slight draft/chord error on outer fillet)
+    for (const I of inner) {
+      if (pairedI.has(I.id)) continue;
+      const ro = I.r + t;
+      for (const f of faces) {
+        if (pairedO.has(f.id) || f === I || !(f.kind === 'other' || (f.kind === 'cyl' && !f.concave)) || f.vs.length < 3) continue;
+        let ok = true, zmin = 1e18, zmax = -1e18; for (const v of f.vs) { const q = sub(P(v), I.c0), z = dot(q, I.a), qr = sub(q, mul(I.a, z)); if (Math.abs(len(qr) - ro) > 0.035) { ok = false; break; } zmin = Math.min(zmin, z); zmax = Math.max(zmax, z); }
+        if (!ok || Math.min(zmax, I.zmax) - Math.max(zmin, I.zmin) < 0.01) continue;
+        const u = I.cu, w = I.cw, angs = f.vs.map(v => { const q = sub(P(v), I.c0), qr = sub(q, mul(I.a, dot(q, I.a))); return Math.atan2(dot(qr, w), dot(qr, u)); }).sort((p, q) => p - q);
+        let gap = 0, gi = 0; for (let i = 0; i < angs.length; i++) { const g = i === angs.length - 1 ? angs[0] + 2 * PI - angs[i] : angs[i + 1] - angs[i]; if (g > gap) { gap = g; gi = i; } }
+        const span = 2 * PI - gap; if (Math.abs(span - I.span) > 0.04) continue;
+        const radialAt = ang => add(mul(u, Math.cos(ang)), mul(w, Math.sin(ang)));
+        const midDir = radialAt(angs[(gi + 1) % angs.length] + span / 2);
+        if (dot(I.midDir, midDir) < (I.span < 0.7 ? 0.99 : 0.995)) continue;
+        Object.assign(f, { kind: 'cyl', a: I.a, cu: u, cw: w, c0: I.c0, r: ro, concave: false, a0: angs[(gi + 1) % angs.length], span, zmin, zmax, radialAt, midDir });
+        pairs.push({ I, O: f, t }); pairedO.add(f.id); pairedI.add(I.id); break;
+      }
+    }
   }
   if (SM._dbg) console.log('pairs', pairs.map(p => p.I.id + '/' + p.O.id + ':' + p.t.toFixed(2)).join(' '), 't', t);
   const pairOf = new Map(); for (const p of pairs) if (Math.abs(p.t - t) < 0.04 && !pairOf.has(p.I.id)) pairOf.set(p.I.id, p);
@@ -1015,12 +1033,14 @@ SM.evaluateStacks = function (m, cfg, g, formed, opts) {
 };
 SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   opts = opts || {};
+  const ov = cfg.stepOverrides && cfg.stepOverrides[g.id];
+  const ovFlip = ov && (ov.flip === 0 || ov.flip === 1) ? ov.flip : null;
   const mat = SM.matchMaterial(cfg, m.t, m) || cfg.materials[1];
   const die = cfg.dies.find(d => d.id === (cfg.forceDie || mat.die)) || cfg.dies.find(d => d.id === mat.die) || cfg.dies[0];
   const mach = cfg.machine, vl = opts.sample || (m.sample = m.sample || SM.collisionSample(m, 500));
   const thetaDeg = g.theta * R2D;
   let Ltot = 0; g.edges.forEach(e => { for (const pc of (e.pieces || [e.piece])) Ltot += pc.inner.zmax - pc.inner.zmin; });
-  const out = { ok: false, options: [], mat, die, length: Ltot };
+  const out = { ok: false, options: [], mat, die, length: Ltot, forcedFlip: ovFlip };
   const tons = 1.42 * cfg.uts * m.t * m.t * Ltot / die.v / 8896.44; out.tons = tons;   // air-bend estimate
   const dieCP = getDieCompiled(die), dieP = dieCP.pts;
   const springDeg = mat.springback || 0, samples = [0, 0.25, 0.5, 0.75, 1.0].concat(springDeg ? [1 + springDeg / thetaDeg] : []);
@@ -1162,6 +1182,7 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
     return Object.assign({}, cm, { reasons, soft: cm.soft.slice() });
   });
   if (commons[0].reasons.length > 0 && commons[1].reasons.length > 0) out._bothFailedCommons = true;
+  out.flipInfo = { 0: { R: commons[0].R, frontLeg: commons[0].frontLeg }, 1: { R: commons[1].R, frontLeg: commons[1].frontLeg } };
   // one continuous tool stack must cover the whole span of the bend line (several edges on one line, e.g. a flange at each end of a part)
   const span = Math.max(Ltot, commons[0].xhi - commons[0].xlo); out.span = span;
   const forced = opts.stack && opts.stack.length + SM.shortMax(cfg) + 0.01 >= span ? opts.stack : null;   // reuse a longer stack already in the brake (saves a tool change)
@@ -1218,7 +1239,8 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
     const dieH = die.height, F = SM.FRAME, hLen = SM.HOLDER.len;
     const dY0 = dieCP.minY, dY1 = dieCP.maxY, dZ0 = dieCP.minZ, dZ1 = dieCP.maxZ;
     const pY0 = punCP.minY, pY1 = punCP.maxY, pZ0 = punCP.minZ, pZ1 = punCP.maxZ;
-    commons.forEach(cm => layouts(cm).filter(l => kinds(l)).forEach(lay => {
+    const activeCommons = ovFlip != null ? commons.filter(cm => cm.flip === ovFlip) : commons;
+    activeCommons.forEach(cm => layouts(cm).filter(l => kinds(l)).forEach(lay => {
       const op = Object.assign({}, cm, { reasons: cm.reasons.slice(), soft: cm.soft.slice(), punch: pu, xc: cm.xc, shift: lay.shift, toolOff: lay.toolOff, slack: lay.slack, split: !!lay.split, toolBlocks: lay.blocks, dieBlocks: lay.dieBlocks || null, dieAlign: lay.dieAlign || null, layoutPen: lay.pen, layout: lay });
       if (thetaDeg > 180 - puAng + 3) op.reasons.push(puName + ' cannot form ' + thetaDeg.toFixed(0) + '° (max ' + (180 - puAng) + '°)');
       const dIv = lay.dieIntervals || lay.intervals;
@@ -1703,9 +1725,18 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
       const evalBand = (xs, ys, nP, toe, off) => {
         let R = 0, front = 0;
         for (let i = 0; i < nP; i++) { const y = ys[i]; if (y > R) R = y; if (-y > front) front = -y; }
-        const contact = [];
-        const lim = R - 1.0;
-        for (let i = 0; i < nP; i++) if (ys[i] > lim) contact.push(xs[i]);
+        const contact = [], c05 = [];
+        const lim = R - 1.0, lim05 = R - 0.5;
+        for (let i = 0; i < nP; i++) {
+          const y = ys[i];
+          if (y > lim) contact.push(xs[i]);
+          if (y > lim05) c05.push(xs[i]);
+        }
+        let flatSpan = 0;
+        if (c05.length) {
+          c05.sort((a, b) => a - b);
+          flatSpan = c05[c05.length - 1] - c05[0];
+        }
         let fingers = [];
         if (contact.length) {
           contact.sort((a, b) => a - b);
@@ -1720,29 +1751,41 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
         }
         if (!fingers.length) return null;
         let fr = { R, front, fingers };
+        let oneAlts = null;
         if (fr.fingers.length < 2 && nP >= 4) {
           const gap = 1.27, bin = 2, minOv = 12;
           let x0 = 1e9, x1 = -1e9; for (let i = 0; i < nP; i++) { const x = xs[i]; if (x < x0) x0 = x; if (x > x1) x1 = x; }
           const nb = Math.ceil((x1 - x0) / bin) + 1, prof = new Array(nb).fill(-1e9);
           for (let i = 0; i < nP; i++) { const k = Math.round((xs[i] - x0) / bin); if (ys[i] > prof[k]) prof[k] = ys[i]; }
           const rMax = half + gap;
-          const place = y => {
-            const ok = fx => {
+          const place = (y, minO, oneFinger) => {
+            const ovAt = fx => {
               let ov = 0;
               let k0 = Math.floor((fx - rMax - x0) / bin); if (k0 < 0) k0 = 0;
               let k1 = Math.ceil((fx + rMax - x0) / bin); if (k1 >= nb) k1 = nb - 1;
               for (let k = k0; k <= k1; k++) {
                 if (prof[k] < -1e8) continue;
                 const x = x0 + k * bin;
-                if (Math.abs(x - fx) <= rMax && prof[k] > y + 0.5) return false;
+                if (Math.abs(x - fx) <= rMax && prof[k] > y + 0.5) return -1;
                 if (Math.abs(x - fx) <= half && Math.abs(prof[k] - y) <= 0.5) ov += bin;
               }
-              return ov >= minOv;
+              return ov >= minO ? ov : -1;
             };
-            const cs = []; for (let fx = x0 - half; fx <= x1 + half; fx += 2) if (ok(fx)) cs.push(fx);
+            const cs = [], ovs = []; for (let fx = x0 - half; fx <= x1 + half; fx += 2) { const ov = ovAt(fx); if (ov >= 0) { cs.push(fx); ovs.push(ov); } }
             if (!cs.length) return null;
             const a = cs[0], b = cs[cs.length - 1];
-            return b - a >= fwid ? { fingers: [a + Math.min(25.4, (b - a - fwid) / 4), b - Math.min(25.4, (b - a - fwid) / 4)], spread: b - a } : { fingers: [(a + b) / 2], spread: 0 };
+            if (!oneFinger && b - a >= fwid) return { fingers: [a + Math.min(25.4, (b - a - fwid) / 4), b - Math.min(25.4, (b - a - fwid) / 4)], spread: b - a, ov: Math.max(...ovs) };
+            // for 1-finger inner tab: pick midpoint of the widest contiguous valid run with peak contact
+            let bestScore = -1, bestFx = (a + b) / 2, bestOv = ovs[0], rs = 0;
+            for (let i = 0; i <= cs.length; i++) {
+              if (i < cs.length && (i === rs || cs[i] - cs[i - 1] <= 2.5)) continue;
+              const midIdx = (rs + i - 1) >> 1;
+              const maxOv = Math.max(...ovs.slice(rs, i));
+              const score = Math.min(24, maxOv) * 100 + (cs[i - 1] - cs[rs]);
+              if (score > bestScore) { bestScore = score; bestFx = cs[midIdx]; bestOv = maxOv; }
+              rs = i;
+            }
+            return { fingers: [bestFx], spread: 0, ov: bestOv };
           };
           const lvSet = new Set(); for (let k = 0; k < nb; k++) if (prof[k] > -1e8) { const v = Math.round(prof[k] * 2) / 2; if (v < R - 0.5) lvSet.add(v); }
           const levels = [...lvSet].sort((a, b) => b - a);
@@ -1750,9 +1793,35 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
             const y0 = levels[li], ys2 = [];
             for (let k = 0; k < nb; k++) if (Math.abs(prof[k] - y0) <= 0.5) ys2.push(prof[k]);
             if (ys2.length * bin < fwid) continue;
-            ys2.sort((a, b) => a - b); const y = ys2[ys2.length >> 1], pl = place(y);
+            ys2.sort((a, b) => a - b); const y = ys2[ys2.length >> 1], pl = place(y, minOv, false);
             if (!pl || pl.fingers.length < 2 || pl.spread < 25.4) continue;
             fr = { R: y, fingers: pl.fingers, front, level: true }; break;
+          }
+          // If outer edge is curved/pointed (< 20 mm flat) and no 2-finger inner shelf exists, scan all inner levels for a clear 1-finger flat tab
+          if (!fr.level && flatSpan < 20) {
+            const alts = [];
+            for (let li = 0; li < levels.length; li++) {
+              const y0 = levels[li]; if (y0 < 8.0 || y0 >= R - 1.5) continue;
+              const ys2 = []; for (let k = 0; k < nb; k++) if (Math.abs(prof[k] - y0) <= 0.25) ys2.push(prof[k]);
+              if (ys2.length * bin < 6) continue;
+              ys2.sort((a, b) => a - b); const y = ys2[ys2.length >> 1];
+              if (alts.some(q => Math.abs(q.R - y) < 1.5)) continue;
+              const pl = place(y, 6, true);
+              if (!pl || !pl.fingers.length) continue;
+              let tightOv = 0;
+              const fx0 = pl.fingers[0];
+              let k0 = Math.max(0, Math.floor((fx0 - half - x0) / bin)), k1 = Math.min(nb - 1, Math.ceil((fx0 + half - x0) / bin));
+              for (let k = k0; k <= k1; k++) if (Math.abs(prof[k] - y) <= 0.2) tightOv += bin;
+              if (tightOv < 6) continue;
+              const ciA = [], cxsA = [];
+              for (let i = 0; i < nP; i++) if (ys[i] > y - 1 && ys[i] < y + 1) cxsA.push(xs[i]);
+              if (cxsA.length) { cxsA.sort((a, b) => a - b); let s0 = cxsA[0], p0 = cxsA[0]; for (let i = 1; i < cxsA.length; i++) { if (cxsA[i] - p0 > 3) { ciA.push([s0, p0]); s0 = cxsA[i]; } p0 = cxsA[i]; } ciA.push([s0, p0]); }
+              alts.push({ R: y, Rr: y + off, zo: toe ? t : 0, fr: { R: y, fingers: pl.fingers, front, level: true }, ci: ciA, curved: false, flatSpan: tightOv });
+            }
+            if (alts.length) {
+              alts.sort((a, b) => (Math.min(30, b.flatSpan) - Math.min(30, a.flatSpan)) || (b.R - a.R));
+              oneAlts = alts.slice(0, 4);
+            }
           }
         }
         const R2 = fr.R, Rr = R2 + off, ci = [];
@@ -1764,7 +1833,8 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
           for (let i = 1; i < cxs.length; i++) { if (cxs[i] - pv > 3) { ci.push([st, pv]); st = cxs[i]; } pv = cxs[i]; }
           ci.push([st, pv]);
         }
-        return { R: R2, Rr, zo: toe ? t : 0, fr, ci };
+        const isCurved = !fr.level && flatSpan < 20;
+        return { R: R2, Rr, zo: toe ? t : 0, fr, ci, curved: isCurved, flatSpan: fr.level ? 50.8 : flatSpan, oneAlts };
       };
       baseF = { riser: evalBand(rx, ry, rn, false, 0), toe: evalBand(tx, ty, tn, true, foot) };
       pc.fingerBase.set(fbKey, baseF);
@@ -1774,10 +1844,9 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
     const blocks = (op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]);
     const dblocks = (op.dieBlocks || op.toolBlocks || []).map(bl => [bl.c - bl.len / 2, bl.c + bl.len / 2]);
     const dY0 = dieCP.minY, dY1 = dieCP.maxY, pY0 = punCP.minY, pY1 = punCP.maxY;
-    const res = {};
-    for (const orient of ['riser', 'toe']) {
-      const bf = baseF[orient];
-      if (!bf || (!bf.zo && bf.R - foot < die.width / 2 - 0.5)) { res[orient] = null; continue; }
+    const minFl = die.v * 0.5 + m.t;
+    const evalOne = (bf, orient) => {
+      if (!bf || (!bf.zo && bf.R - foot < die.width / 2 - 0.5)) return null;
       const toe = orient === 'toe';
       const R = bf.R, Rr = bf.Rr, fr = bf.fr, ci = bf.ci;
       const zo = toe ? (R < die.width / 2 ? below : (below + t) / 2) : 0;
@@ -1815,8 +1884,20 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
         cand.sort((a, b) => Math.abs(a - f0) - Math.abs(b - f0));
         const fx = cand.find(c => !hits(c) && chosen.every(o => Math.abs(c - o) >= fwid - 0.01)); if (fx != null) chosen.push(fx);
       });
+      if (!chosen.length) return null;
       const cands = []; ci.forEach(iv => { const ov = Math.min(6, (iv[1] - iv[0]) / 2), a0 = iv[0] + ov - half, a1 = iv[1] - ov + half; for (let x = a0; x <= a1 + 1e-6; x += Math.max(4, (a1 - a0) / 40 || 4)) if (!hits(x)) cands.push(x); });
-      res[orient] = chosen.length ? { R, front: fr.front, fingers: chosen.sort((a, b) => a - b), z: zo, cands, level: !!fr.level } : null;
+      return { R, front: fr.front, fingers: chosen.sort((a, b) => a - b), z: zo, cands, level: !!fr.level, curved: !!bf.curved, flatSpan: bf.flatSpan };
+    };
+    const res = {};
+    for (const orient of ['riser', 'toe']) {
+      const bf = baseF[orient];
+      let picked = null;
+      if (bf && bf.oneAlts) {
+        for (let ai = 0; ai < bf.oneAlts.length && !picked; ai++) {
+          if (bf.oneAlts[ai].R >= minFl - 0.05) picked = evalOne(bf.oneAlts[ai], orient);
+        }
+      }
+      res[orient] = picked || evalOne(bf, orient);
     }
     return res;
   };
@@ -1844,8 +1925,10 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
     l => l.kind === 'single' && !l.pref && (l.shift || l.demote),
     l => l.kind === 'split',
   ];
+  let curvedCand = null;
   for (let k = 0; k < plist.length && !chosen; k++) {
     const pu = plist[k];
+    if (pu.fallback && curvedCand) { chosen = curvedCand; break; }
     // a gooseneck can be mounted either way round: unless Setup fixes it, try both and keep the one that registers an unbent edge
     const variants = pu.throat && cfg.gooseRelief !== 'front' && cfg.gooseRelief !== 'back' ? [Object.assign({}, pu, { reliefBack: false }), Object.assign({}, pu, { reliefBack: true })] : [pu];
     for (let ti = 0; ti < tiers.length && !chosen; ti++) {
@@ -1860,12 +1943,19 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
         const dc = denseCheck(o);
         if (dc) { o.reasons.push('a part of the sheet hits ' + dc.what + ' (' + Math.round(dc.at * 100) + '% through the stroke)'); o.hitInfo = dc; continue; }
         const fit = placeFingers(o); o.fingerOK = fit;
-        const d = fit.riser || fit.toe;
-        if (d) { chosen = o; o.R = d.R; o.backLeg = d.R; o.fingers = d.fingers; o.fingerZ = d.z || 0; o.fingerPos = fit.riser ? undefined : 'toe'; if (d.front != null) o.frontLeg = Math.max(o.frontLeg, d.front); break; }
-        o.reasons.push('the back gauge fingers cannot clear the die or punch (back leg ' + (o.R / 25.4).toFixed(2) + '")');
+        const d = (fit.riser && !fit.riser.curved) ? fit.riser : (fit.toe && !fit.toe.curved) ? fit.toe : (fit.riser || fit.toe);
+        if (d) {
+          o.R = d.R; o.backLeg = d.R; o.fingers = d.fingers; o.fingerZ = d.z || 0; o.fingerPos = fit.riser ? undefined : 'toe'; o.curved = !!d.curved; o.curvedContact = !!d.curved;
+          if (d.front != null) o.frontLeg = Math.max(o.frontLeg, d.front);
+          if (!d.curved) { chosen = o; break; }
+          if (!curvedCand) curvedCand = o;
+        } else {
+          o.reasons.push('the back gauge fingers cannot clear the die or punch (back leg ' + (o.R / 25.4).toFixed(2) + '")');
+        }
       }
     }
   }
+  if (!chosen && curvedCand) chosen = curvedCand;
   out.options = all;
   if (chosen) { out.best = chosen; out.ok = true; }
   else {
@@ -1983,16 +2073,18 @@ SM.gaugeSelect = function (m, cfg, step) {
   } else if (ov && ov.fingerPos === 'riser' && fo.riser) {
     pick = A;
     if (fo.toe) alt = SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe);
-  } else if (!A || A.hit) {
+  } else if (!A || A.hit || (fo.riser && fo.riser.curved && fo.toe && !fo.toe.curved)) {
     let B = fo.toe ? SM.gaugeCheck(m, cfg, g, step.formedBefore, b, e.die, 'toe', fo.toe) : null;
     if (B && B.hit) { const [s2, r2] = relocate('toe', fo.toe, B); if (s2 !== fo.toe) { fo.toe = s2; B = r2; } }
     // shop rule: a flange long enough to reach the upper edge registers there; the lower (extended) edge is for short flanges
-    if (!A) pick = B; else { alt = B; if (A.hit && A.exceeds && B && !(B.hit && B.exceeds)) { pick = B; alt = A; } }   // unless the upper edge would need more retract than the gauge has
+    if (!A) pick = B;
+    else if (fo.riser.curved && fo.toe && !fo.toe.curved && B && !(B.hit && B.exceeds)) { pick = B; alt = A; }
+    else { alt = B; if (A.hit && A.exceeds && B && !(B.hit && B.exceeds)) { pick = B; alt = A; } }   // unless the upper edge would need more retract than the gauge has
   }
   if (!pick) return { eval: e, gauge: null };
   const sol = pick.orient === 'toe' ? fo.toe : fo.riser;
   const cands = sol.cands && sol.cands.length ? [Math.min(...sol.cands), Math.max(...sol.cands)] : null;
-  const ev = Object.assign({}, e, { best: Object.assign({}, b, { R: sol.R, backLeg: sol.R, fingers: sol.fingers, fingerZ: sol.z || 0, fingerPos: pick.orient === 'toe' ? 'toe' : undefined, fingersMoved: !!sol.moved, fingersLevel: !!sol.level, hasRiser: !!fo.riser, hasToe: !!fo.toe, fingerOffset: shiftMm, fingerCands: cands }) });
+  const ev = Object.assign({}, e, { best: Object.assign({}, b, { R: sol.R, backLeg: sol.R, fingers: sol.fingers, fingerZ: sol.z || 0, fingerPos: pick.orient === 'toe' ? 'toe' : undefined, fingersMoved: !!sol.moved, fingersLevel: !!sol.level, hasRiser: !!fo.riser, hasToe: !!fo.toe, fingerOffset: shiftMm, fingerCands: cands, curved: !!sol.curved, curvedContact: !!sol.curved }) });
   const gauge = pick.hit ? Object.assign({}, pick, { alt: alt && alt.hit ? { orient: alt.orient, delta: alt.delta, pFirst: alt.pFirst } : (alt ? { orient: alt.orient, delta: 0, clear: true } : null) }) : null;
   return { eval: ev, gauge };
 };
@@ -2043,7 +2135,7 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
     const seen = new Set(); cand.forEach(st => { if (seen.has(skey(st))) return; seen.add(skey(st)); reuse(S, gi, st).forEach(e => list.push(e)); });
     fMemo.set(k, list); return list;
   };
-  const penOf = (e, S, gi) => 0.05 * popc(S) * m.groups[gi].theta / (Math.PI / 2) + (e.ok ? (e.best.soft.length ? 4 : 0) + (e.best.angledContact ? 8 : 0) + (e.best.foldedContact ? 0.75 : 0) + (e.best.punch.penalty || 0) + (e.best.layoutPen || 0) : 1000 + e.best.reasons.length * 100);
+  const penOf = (e, S, gi) => 0.05 * popc(S) * m.groups[gi].theta / (Math.PI / 2) + (e.ok ? (e.best.soft.length ? 4 : 0) + (e.best.angledContact ? 8 : 0) + (e.best.curvedContact ? 8 : 0) + (e.best.foldedContact ? 0.75 : 0) + (e.best.punch.penalty || 0) + (e.best.layoutPen || 0) : 1000 + e.best.reasons.length * 100);
   const trans = (a, b) => { // a,b group ids; cost of going from bend a to bend b
     if (a < 0) return 0; const A = m.groups[a], B = m.groups[b];
     let c = 0; if (A.dir !== B.dir) c += 3;                       // turn the part over
@@ -2194,7 +2286,7 @@ SM.beamEvalSlice = function (m, cfg, beamSlice, stacks, keyStacksArr, fixed) {
     const seen = new Set(); cand.forEach(st => { if (seen.has(skey(st))) return; seen.add(skey(st)); reuse(S, gi, st).forEach(e => list.push(e)); });
     fMemo.set(k, list); return list;
   };
-  const penOf = (e, S, gi) => 0.05 * popc(S) * m.groups[gi].theta / (Math.PI / 2) + (e.ok ? (e.best.soft.length ? 4 : 0) + (e.best.angledContact ? 8 : 0) + (e.best.foldedContact ? 0.75 : 0) + (e.best.punch.penalty || 0) + (e.best.layoutPen || 0) : 1000 + e.best.reasons.length * 100);
+  const penOf = (e, S, gi) => 0.05 * popc(S) * m.groups[gi].theta / (Math.PI / 2) + (e.ok ? (e.best.soft.length ? 4 : 0) + (e.best.angledContact ? 8 : 0) + (e.best.curvedContact ? 8 : 0) + (e.best.foldedContact ? 0.75 : 0) + (e.best.punch.penalty || 0) + (e.best.layoutPen || 0) : 1000 + e.best.reasons.length * 100);
   const trans = (a, b) => { if (a < 0) return 0; const A = m.groups[a], B = m.groups[b]; let c = 0; if (A.dir !== B.dir) c += 3; if (Math.abs(dot(A.axis, B.axis)) < 0.999) c += 1; return c; };
   const pieces = half => { const t = half.slice(half.indexOf(':') + 1); if (!t) return 1; if (t.startsWith('split:')) { try { return [].concat(...JSON.parse(t.slice(6))).length; } catch (e) { return 2; } } return t.split('+').length; };
   const toolC = (k0, k1) => { const b = k1.split('||'); if (k0 == null) return SM.TOOL_PIECE_COST * (pieces(b[0]) + pieces(b[1])); if (k0 === k1) return 0; const a = k0.split('||');
