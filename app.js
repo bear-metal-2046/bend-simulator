@@ -230,7 +230,12 @@ function recompute(fresh) {
   if (!so.order) { const r = readTools()[partKey(S.name)]; if (r && r.n === m.groups.length && Array.isArray(r.order) && r.order.length === r.n) so.order = r.order; }
   S.cfg.forcePunch = S.cfg.forceDie = null;
   const cfgP = Object.assign({}, S.cfg, { bendTools: bendTools(m.groups.length) });
-  S.plan = SM.planSequence(m, cfgP, null, so.order);
+  // a line of bends that an earlier bend has moved off one line (e.g. a side flange cut by a kink) is bent one piece at a time when
+  // that is the only way to make the part: the pieces then count as separate bends, and orders and tools saved for that count apply
+  S.plan = SM.planWithSplits(m, cfgP, null, so.order, n => { const s2 = savedOrder(n); let ord = s2.order;
+    if (!ord) { const r = readTools()[partKey(S.name)]; if (r && r.n === n && Array.isArray(r.order) && r.order.length === r.n) ord = r.order; }
+    return { order: ord, src: s2.src, bendTools: bendTools(n) }; });
+  if (S.plan.splitGroups) S.orderSrc = S.plan.orderSrc;
   // blocked with today's tooling: would the back-ordered sizes fix it? (tells designers whether it is the part or the tools)
   S.plannedFix = false;
   S.plannedLens = [];
@@ -702,11 +707,11 @@ function stepHTML(st, label) {
   return `<div class="step" role="button" tabindex="0" data-i="${st.i}" aria-current="false">
     <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
     <dl class="kv">
+      ${ev.length ? `<dt>Bend width</dt><dd>${(Math.round(ev.length / IN * 1e4) / 1e4).toFixed(2)}"</dd>` : ''}
       <dt>Punch</dt><dd>${pSel}</dd>
       <dt>Punch stack</dt><dd>${psSel}</dd>
       <dt>Die</dt><dd>${dSel}</dd>
       <dt>Die stack</dt><dd>${dsSel}</dd>
-      ${ev.length ? `<dt>Bend width</dt><dd>${(Math.round(ev.length / IN * 1e4) / 1e4).toFixed(2)}"</dd>` : ''}
       <dt>Gauge finger</dt><dd>${fSel}</dd>
       ${ed ? `<dt>Edge to bend line</dt><dd>${(Math.round(ed / IN * 1e4) / 1e4).toFixed(3)}"</dd>` : ''}
       <dt>X</dt><dd class="gmv">${(Math.round(xr.x / IN * 1000) / 1000).toFixed(3)}"${b.fingersLevel ? ' <b>Both fingers on the wide straight part of the edge</b>, not on the narrow tab that sticks out farther: it holds the part square. The tab passes beside the fingers.' : ''}${b.fingersMoved ? ' <b>Fingers moved off centre</b> so the part never swings into them: set them where the brake view shows, and before pressing check that the flange beside this bend is not resting on a finger (only the sheet edge should touch it).' : ''}</dd>

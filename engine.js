@@ -336,7 +336,7 @@ function assignZones(m, P, Nn, key) {
  * ===================================================================== */
 SM.buildKinematics = function (m, K) {
   m._dpose = null; m._dhit = null;   // posed copies and last hit points kept by the collision check
-  m._cmn = null; m._qpose = null; m._fref = null;   // per-bend set-up facts, quick-test poses and finger edges, shared while one plan is made
+  m._cmn = null; m._qpose = null; m._fref = null; m._tilt = null; m._split = null;   // per-bend set-up facts, quick-test poses and finger edges, shared while one plan is made
   const pos = m.mesh.pos; const P = i => [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]];
   m.K = K;
   for (const e of m.edges) {
@@ -708,8 +708,11 @@ SM.fingerLevel = function (P, mach, zlo, zhi, fr, count) {   // count: how many 
   const cur = fr.fingers.length >= 2 ? Math.abs(fr.fingers[fr.fingers.length - 1] - fr.fingers[0]) : 0;
   if (fr.fingers.length >= 2) return null;                   // already two fingers on the farthest-back edge: keep it
   const levels = [...new Set(prof.filter(v => v > -1e8).map(v => Math.round(v * 2) / 2))].filter(y => y < fr.R - 0.5).sort((a, b) => b - a);
-  for (const y0 of levels.slice(0, 12)) {
-    const ys = prof.filter(v => Math.abs(v - y0) <= 0.5); if (ys.length * bin < fwid) continue;
+  // only levels with a finger's width of straight edge count: a rounded tab gives a level every 0.5 mm down its arc, and those
+  // must not use up the 12 tries before the long straight edge a few mm closer to the die is reached
+  const wide = levels.filter(y0 => prof.filter(v => Math.abs(v - y0) <= 0.5).length * bin >= fwid);
+  for (const y0 of wide.slice(0, 12)) {
+    const ys = prof.filter(v => Math.abs(v - y0) <= 0.5);
     const ys2 = ys.slice().sort((a, b) => a - b), y = ys2[ys2.length >> 1], pl = place(y);   // the edge itself (median), not a corner blend next to it
     if (!pl || pl.fingers.length < 2 || pl.spread < cur + 25.4) continue;
     let front = 0; pts.forEach(p => { if (-p[1] > front) front = -p[1]; });
@@ -1385,6 +1388,46 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
   return finish(order, evs, r0.cost, false);
 };
 
+
+/* A bend group is one line of bends made in one stroke. When the pieces of that line sit on different flat panels (another bend
+ * runs between them, e.g. a long side flange cut by a small kink across the part), forming that other bend first moves them off
+ * one line, so they can no longer be made in one stroke. splitGroups makes each such piece (per panel it hangs from) a bend of its
+ * own, numbered after the existing bends; each one is then bent on its own, with the part slid along the tools as needed.
+ * Returns the ids of the new groups ([] when nothing could be split). */
+SM.splitGroups = function (m, gids) {
+  const added = [];
+  gids.forEach(gid => {
+    const g = m.groups[gid]; if (!g) return;
+    const byPanel = new Map(); g.edges.forEach(e => { if (!byPanel.has(e.parent)) byPanel.set(e.parent, []); byPanel.get(e.parent).push(e); });
+    if (byPanel.size < 2) return;
+    const parts = [...byPanel.values()].sort((a, b) => b.reduce((s, e) => s + SM.pieceLen(e.piece), 0) - a.reduce((s, e) => s + SM.pieceLen(e.piece), 0));
+    g.edges = parts[0]; g.splitOf = g.splitOf != null ? g.splitOf : gid;
+    parts.slice(1).forEach(es => { const ng = { id: m.groups.length, edges: es, axis: g.axis, p0: g.p0, theta: g.theta, r: g.r, dir: g.dir, splitOf: gid };
+      es.forEach(e => { e.group = ng.id; }); m.groups.push(ng); added.push(ng.id); });
+  });
+  if (added.length) { m._cmn = null; m._qpose = null; m._fref = null; m._tilt = null; m._dpose = null; m._dhit = null; m._split = (m._split || []).concat(added); }
+  return added;
+};
+/* Bends that cannot be made: when a line of bends fails only because it spans panels that an earlier bend has moved off one line,
+ * try making its pieces one at a time (splitGroups). Kept only when it makes the part buildable (or leaves fewer bends blocked). */
+SM.planWithSplits = function (m, cfg, onProgress, fixed, forN) {   // forN(number of bends) -> {order, bendTools} saved for that many bends
+  let r = SM.planSequence(m, cfg, onProgress, fixed);
+  for (let pass = 0; pass < 3 && !r.feasible && m.groups.length < 16; pass++) {
+    const bad = r.steps.filter(q => !q.eval.ok).map(q => q.group).filter(gid => new Set(m.groups[gid].edges.map(e => e.parent)).size > 1);
+    if (!bad.length) break;
+    const saved = m.groups.map(g => ({ g, edges: g.edges.slice(), splitOf: g.splitOf })), n0 = m.groups.length;
+    if (!SM.splitGroups(m, bad).length) break;
+    const o = (forN && forN(m.groups.length)) || {}, r2 = SM.planSequence(m, o.bendTools ? Object.assign({}, cfg, { bendTools: o.bendTools }) : cfg, onProgress, o.order || null);
+    r2.orderSrc = o.src || null;
+    const nBad = x => x.steps.filter(q => !q.eval.ok).length;
+    if (r2.feasible || nBad(r2) < nBad(r)) { r = r2; r.splitGroups = m._split.slice(); continue; }
+    // no better: put the bend lines back as they were
+    m.groups.length = n0; saved.forEach(o => { o.g.edges = o.edges; o.g.splitOf = o.splitOf; o.edges.forEach(e => { e.group = o.g.id; }); });
+    m._split = (m._split || []).filter(id => id < n0); m._cmn = null; m._qpose = null; m._fref = null; m._tilt = null; m._dpose = null; m._dhit = null;
+    break;
+  }
+  return r;
+};
 
 /* Plan, then for heavy-radius parts (FIRST field elements) where a gooseneck had to be used for some bend: try that gooseneck for
  * every bend. The shop prefers one punch for the whole part (a slightly different radius) over a punch change at the machine. */

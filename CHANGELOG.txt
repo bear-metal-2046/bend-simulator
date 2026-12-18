@@ -1,6 +1,21 @@
 Bear Metal 2046 Bend Simulator - CHANGELOG
 Newest release first. Each release lists what changed and which files were updated.
 
+V1.1.3  2026-12-18
+  Fixes (found on SMP_C03)
+  - Back gauge: when one narrow tab (even a rounded one) sticks out farthest, the fingers now go on the long straight
+    edge instead, with two fingers so the part sits square. Before, a rounded tab could hide that edge and the part
+    was registered on one finger at the tab.
+  - A side flange that runs along both sides of a small kink (one bend line, cut by a bend across the part) is now
+    bent one piece at a time when that is the only way to make the part: kink first, then each flange piece on its
+    own, sliding the part to the left end of the tooling for one and the right end for the other. Only used when
+    the part cannot be made with the whole flange in one stroke; the second piece gets its own bend number.
+  Files: engine.js, app.js, CHANGELOG.txt
+
+V1.1.2  2026-12-15
+  - Step cards: "Bend width" moved to the top of each card.
+  Files: app.js
+
 V1.1.1  2026-12-15
   Fixes (found on HBSS_Plate9)
   - A bend line cut into pieces by slots or holes along it was read as only its first short piece (0.15" on
