@@ -392,6 +392,10 @@
           const detailNotes = [];
           if (ev.stack) detailNotes.push('PStack=' + formatStackShort(ev.stack));
           if (ev.dieStack) detailNotes.push('DStack=' + formatStackShort(ev.dieStack));
+          if (sb.dieBlocks && sb.dieBlocks.length && sb.toolBlocks && sb.toolBlocks.length) {
+            const dOff = sb.dieBlocks[0].c - sb.toolBlocks[0].c;
+            if (Math.abs(dOff) > 0.5) detailNotes.push(`DieOff=${(Math.abs(dOff) * scale).toFixed(2)}${units} ${dOff > 0 ? 'R' : 'L'}`);
+          }
           detailNotes.push(`R=${(gaugeZ * scale).toFixed(3)}${units}`);
           detailNotes.push(sb.fingerPos === 'toe' ? 'Toe' : 'Top');
           if (st.rotate) detailNotes.push('Rotate');

@@ -296,16 +296,39 @@ export function initHomeView({
       </article>`;
   }
 
+  let lastExportMsg = '';
+
+  function batchAudit(items) {
+    const blockedParts = [];
+    const driftParts = [];
+    for (const item of items) {
+      if (!item.plan || !item.model || !item.model.ok) continue;
+      const blocked = (item.plan.steps || []).filter((st) => st.eval && !st.eval.ok).length;
+      if (blocked > 0) blockedParts.push({ name: cleanStem(item.name), blocked });
+      const mat = SM.matchMaterial ? SM.matchMaterial(S.cfg, item.model.t, item.model) : null;
+      if (mat && (item.model.groups || []).some((g) => Math.abs((g.r || 0) - mat.radius) >= 0.12)) {
+        driftParts.push(cleanStem(item.name));
+      }
+    }
+    return { blockedParts, driftParts };
+  }
+
   function exportAllBendcutZip() {
     const ready = (S.batch || []).filter((x) => x.plan && x.mesh && x.model && x.model.ok && !x.stale);
     if (!ready.length) return;
+    const audit = batchAudit(ready);
+    if (audit.blockedParts.length) {
+      const summary = audit.blockedParts.map((p) => `${p.name} (${p.blocked} blocked)`).join(', ');
+      if (!confirm(`Some parts still have blocked bends:\n${summary}\n\nExport all ${ready.length} .bendcut-part files anyway?`)) return;
+    }
     const entries = [];
     const seenNames = new Set();
+    let driftCount = 0;
     for (const item of ready) {
       const steps = buildStepsForItem(item);
       const itemCfg = item.stepOverrides ? Object.assign({}, S.cfg, { stepOverrides: item.stepOverrides }) : S.cfg;
       const fakeS = { cfg: itemCfg, model: item.model, plan: item.plan, steps, name: item.name, mesh0: item.mesh };
-      const { spec } = BendcutExport.buildPartSpec({
+      const { spec, diagnostics } = BendcutExport.buildPartSpec({
         SM,
         Drawing,
         S: fakeS,
@@ -317,6 +340,7 @@ export function initHomeView({
           includeFolded: true,
         },
       });
+      if (diagnostics && diagnostics.radiusDrift && diagnostics.radiusDrift.length) driftCount++;
       const compiled = BendcutExport.compileBendcutPart(spec, { includeToolingNote: true });
       let fname = compiled.filename;
       let k = 2;
@@ -328,6 +352,11 @@ export function initHomeView({
     }
     const zipBlob = buildZip(entries);
     downloadBlob('bendcut-parts-batch.zip', zipBlob);
+    const notes = [];
+    if (audit.blockedParts.length) notes.push(`${audit.blockedParts.length} with blocked bends`);
+    if (driftCount) notes.push(`${driftCount} with radius drift`);
+    lastExportMsg = `Exported ${entries.length} .bendcut-part file${entries.length === 1 ? '' : 's'}${notes.length ? ' (' + notes.join(', ') + ')' : ''}.`;
+    render();
   }
 
   function exportAllDxfZip() {
@@ -389,6 +418,17 @@ export function initHomeView({
       byThick.set(lbl, (byThick.get(lbl) || 0) + (x.qty || 1));
     }
     const thickRows = [...byThick.entries()].map(([k, v]) => `<div><span>${esc(k)}</span><b>${v} pcs</b></div>`).join('') || '<div class="hint">Load parts to see gauge summary.</div>';
+    const exportAudit = batchAudit(done.filter((x) => !x.stale));
+    const auditHtml = [];
+    if (exportAudit.blockedParts.length) {
+      auditHtml.push(`<p class="note bad" style="margin:0 0 8px"><b>${exportAudit.blockedParts.length}</b> part${exportAudit.blockedParts.length > 1 ? 's have' : ' has'} blocked bends.</p>`);
+    }
+    if (exportAudit.driftParts.length) {
+      auditHtml.push(`<p class="note" style="margin:0 0 8px"><b>${exportAudit.driftParts.length}</b> part${exportAudit.driftParts.length > 1 ? 's differ' : ' differs'} from your tested bend radius (flat-length shift possible).</p>`);
+    }
+    if (lastExportMsg) {
+      auditHtml.push(`<p class="hint" style="margin:0 0 8px;color:var(--good)">${esc(lastExportMsg)}</p>`);
+    }
 
     root.innerHTML = `
       <div class="home-bar">
@@ -436,6 +476,7 @@ export function initHomeView({
           </div>
           <div class="home-box">
             <h3>Batch Export &amp; Actions</h3>
+            ${auditHtml.join('')}
             <div class="home-acts">
               <button type="button" class="btn primary" id="hbExportBc" ${done.length && !staleCnt ? '' : 'disabled'}>Download all .bendcut-part (.zip)</button>
               <button type="button" class="btn" id="hbExportDxf" ${done.length ? '' : 'disabled'}>Download all flat DXFs (.zip)</button>

@@ -2,7 +2,7 @@
 /* global importScripts, occtimportjs, SM */
 'use strict';
 
-importScripts('./occt-import-js.js', './engine.js?v=18');
+importScripts('./occt-import-js.js', './engine.js?v=19');
 
 let occtPromise = null;
 let cachedModel = null;
@@ -131,10 +131,11 @@ self.onmessage = async (ev) => {
       const posCopy = mesh.pos.slice();
       const norCopy = mesh.nor.slice();
       const idxCopy = mesh.idx.slice();
-      if (msg.allowParallel && model.groups.length > 7 && !so.order) {
+      if (msg.allowParallel && model.groups.length >= 6 && !so.order) {
         self.postMessage(
           {
             type: 'needParallelBeam',
+            mode: model.groups.length > 7 ? 'beam' : 'dp',
             id,
             mesh: { pos: posCopy, nor: norCopy, idx: idxCopy, faces: mesh.faces },
             nGroups: model.groups.length,

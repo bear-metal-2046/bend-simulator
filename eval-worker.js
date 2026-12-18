@@ -2,7 +2,7 @@
 /* global importScripts, SM */
 'use strict';
 
-importScripts('./engine.js?v=18');
+importScripts('./engine.js?v=19');
 
 let cachedModel = null;
 let cachedPartKey = null;
@@ -67,9 +67,15 @@ self.onmessage = (ev) => {
       self.postMessage({ type: 'beamStepResult', id, cands: out.cands, keyStacks: out.keyStacks });
       return;
     }
+    if (msg.type === 'dpRoot') {
+      const { model, cfg } = ensureModel(msg);
+      const res = SM.planSequence0(model, cfg, null, null, { rootGi: msg.rootGi, rawOnly: true });
+      self.postMessage({ type: 'dpRootResult', id, rootGi: msg.rootGi, cost: res.cost, order: res.order, evs: res.evs });
+      return;
+    }
     if (msg.type === 'finishBeam') {
       const { model, cfg } = ensureModel(msg);
-      const plan = SM.finishBeamPlan(model, cfg, msg.order, msg.evs, msg.cost);
+      const plan = SM.finishBeamPlan(model, cfg, msg.order, msg.evs, msg.cost, msg.approximate);
       self.postMessage({ type: 'finishBeamResult', id, plan: serializePlan(plan, { orderSrc: msg.orderSrc || null }) });
       return;
     }

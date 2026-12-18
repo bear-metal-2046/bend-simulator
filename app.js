@@ -5,10 +5,10 @@ import { RenderPass } from './addons/postprocessing/RenderPass.js';
 import { GTAOPass } from './addons/postprocessing/GTAOPass.js';
 import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
-import { initDrawingTab } from './drawtab.js?v=18';
-import { initBendcutTab } from './bendcuttab.js?v=18';
-import { initHomeView, renderIsoThumb } from './hometab.js?v=18';
-import { renderInventory, applyLibrary } from './inventory.js?v=18';
+import { initDrawingTab } from './drawtab.js?v=19';
+import { initBendcutTab } from './bendcuttab.js?v=19';
+import { initHomeView, renderIsoThumb } from './hometab.js?v=19';
+import { renderInventory, applyLibrary } from './inventory.js?v=19';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -158,7 +158,7 @@ const EvalPool = (() => {
     try {
       const nW = maxW();
       pool = Array.from({ length: nW }, () => {
-        const w = new Worker('./eval-worker.js?v=18');
+        const w = new Worker('./eval-worker.js?v=19');
         const pending = new Map();
         w.onmessage = (ev) => {
           const msg = ev.data || {}, j = pending.get(msg.id);
@@ -270,9 +270,29 @@ const EvalPool = (() => {
     }
     return outPlan;
   }
+  async function runParallelDP(mesh, name, partKey, cfg, n, onProgress) {
+    const p = await setModelAll(mesh, name, partKey, cfg);
+    const W = p.length;
+    let done = 0;
+    const jobs = Array.from({ length: n }, (_, rootGi) =>
+      rpc(p[rootGi % W], { type: 'dpRoot', rootGi, cfg, name, partKey, mesh }).then(r => {
+        done++;
+        if (onProgress) onProgress(Math.round(45 + (done / n) * 50), `Planning bend sequence (${Math.round((done / n) * 100)}%)…`);
+        return r;
+      })
+    );
+    const results = await Promise.all(jobs);
+    let win = null;
+    for (const r of results) {
+      if (!win || r.cost < win.cost - 1e-9) win = r;
+    }
+    const fin = await rpc(p[0], { type: 'finishBeam', order: win.order, evs: win.evs, cost: win.cost, approximate: false, cfg, name, partKey, mesh });
+    return fin.plan;
+  }
   return {
     canUse() { return !failed && typeof Worker !== 'undefined'; },
     runParallelBeam,
+    runParallelDP,
     runExtrasParallel,
   };
 })();
@@ -282,7 +302,7 @@ const SimWorker = (() => {
   const pending = new Map();
   function ensure() {
     if (w) return w;
-    w = new Worker('./worker.js?v=18');
+    w = new Worker('./worker.js?v=19');
     w.onmessage = (ev) => {
       const msg = ev.data || {};
       const job = pending.get(msg.id);
@@ -320,8 +340,11 @@ const SimWorker = (() => {
       const usePar = EvalPool.canUse();
       const res = await call(Object.assign({ type: 'openStep', allowParallel: usePar }, payload), transfer, onProgress);
       if (res.type === 'needParallelBeam') {
-        if (onProgress) onProgress(45, 'Planning bends across parallel workers…');
-        let plan = await EvalPool.runParallelBeam(res.mesh, payload.name, payload.partKey, payload.cfg, res.fixedOrder, onProgress);
+        const isDp = res.mode === 'dp';
+        if (onProgress) onProgress(45, isDp ? 'Planning bend order across parallel workers…' : 'Planning bends across parallel workers…');
+        let plan = isDp
+          ? await EvalPool.runParallelDP(res.mesh, payload.name, payload.partKey, payload.cfg, res.nGroups, onProgress)
+          : await EvalPool.runParallelBeam(res.mesh, payload.name, payload.partKey, payload.cfg, res.fixedOrder, onProgress);
         const used = [...new Set((plan.steps || []).map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
         const mInfo = SM.analyze(res.mesh, payload.cfg);
         const heavy = (mInfo.groups || []).some(g => (g.r || 0) >= 2.5) || SM.isFieldRadius(mInfo);
@@ -343,7 +366,9 @@ const SimWorker = (() => {
       const so = (orderRec && orderRec.own && orderRec.own.n === nGroups)
         ? (orderRec.own.off ? { order: null, src: null } : { order: orderRec.own.order, src: 'yours' })
         : (orderRec && orderRec.proven && orderRec.proven.n === nGroups ? { order: orderRec.proven.order, src: 'proven' } : { order: null, src: null });
-      let plan = await EvalPool.runParallelBeam(mesh, name, partKey, cfg, so.order, onProgress);
+      let plan = nGroups > 7
+        ? await EvalPool.runParallelBeam(mesh, name, partKey, cfg, so.order, onProgress)
+        : await EvalPool.runParallelDP(mesh, name, partKey, cfg, nGroups, onProgress);
       const needPlanned = !plan.feasible && !cfg.usePlanned && cfg.plannedSegments && cfg.plannedSegments.length > 0;
       if (needPlanned) plan = await EvalPool.runExtrasParallel(plan, { gooseTry: [], needPlanned: true, fixedOrder: so.order }, mesh, name, partKey, cfg);
       plan.orderSrc = so.src || null;
@@ -501,6 +526,7 @@ function writeStepOverride(gid, patch) {
   const all = readAllOverrides(), pk = partKey(S.name), cur = Object.assign({}, all[pk] || {});
   const prev = Object.assign({}, cur[gid] || {}, patch || {});
   if (prev.stack === null) delete prev.stack;
+  if (prev.punchId === null || prev.punchId === '') delete prev.punchId;
   if (prev.fingerPos === null || prev.fingerPos === 'auto') delete prev.fingerPos;
   if (prev.flip === null || prev.flip === 'auto') delete prev.flip;
   if (!prev.fingerOffset) delete prev.fingerOffset;
@@ -605,7 +631,7 @@ async function recompute(fresh) {
   const showTimer = setTimeout(() => { if (mySeq === replanSeq) setStatus('Updating bend plan\u2026', null); }, 120);
   try {
     const so = savedOrder(m.groups.length);
-    const res = (m.groups.length > 7 && !so.order && EvalPool.canUse())
+    const res = (m.groups.length >= 6 && !so.order && EvalPool.canUse())
       ? await SimWorker.replanParallel(S.mesh0, S.name, partKey(S.name), cfgSend, savedOrderRec(S.name), m.groups.length, (pct, text) => {
           if (mySeq === replanSeq) { clearTimeout(showTimer); setStatus(text || 'Re-planning bends\u2026', pct); }
         })
@@ -1473,8 +1499,9 @@ function stepHTML(st, label) {
   if (st.toolChange) chips.push('<span class="chip warn">' + (st.changePunch && !st.changeDie ? 'Punch change only (die stays)' : !st.changePunch && st.changeDie ? 'Die change only (punch stays)' : 'Punch and die change') + ' before this bend' + (st.changeWhy ? ': the ' + st.changeWhy.stack.reduce((x, y) => x + y, 0).toFixed(2).replace(/\.?0+$/, '') + '&quot; stack from the last bend ' + (/beside this bend/.test(st.changeWhy.reason) ? 'would press on the part beside this bend' : 'does not fit here (' + st.changeWhy.reason.replace(/^a part of the sheet hits /, 'the part hits ') + ')') : '') + '</span>');
   else if (st.i > 0 && !S.unfold) chips.push('<span class="chip good">Same tools as the last bend</span>');
   if (b.handleDownWarn && !S.cfg.machine.handlesDown) chips.push('<span class="chip warn">Keep the punch clamp handles turned up: turned down they would hit the part</span>');
+  const dieOffMm = (b.dieBlocks && b.dieBlocks.length && b.toolBlocks && b.toolBlocks.length) ? (b.dieBlocks[0].c - b.toolBlocks[0].c) : 0;
   if (st.ev.dieStack) chips.push(st.ev.punchWide ? '<span class="chip flip">Wider punch stays in; shorter die under this bend</span>' : '<span class="chip flip">Wider die stays in; shorter punch for this bend</span>');
-  else if (b.dieBlocks && b.dieBlocks.length && b.toolBlocks && b.toolBlocks.length && Math.abs(b.dieBlocks[0].c - b.toolBlocks[0].c) > 0.5) chips.push(`<span class="chip flip">Offset punch &amp; die (${(Math.abs(b.dieBlocks[0].c - b.toolBlocks[0].c) / IN).toFixed(2)}")</span>`);
+  else if (Math.abs(dieOffMm) > 0.5) chips.push(`<span class="chip flip">Offset punch &amp; die (${(Math.abs(dieOffMm) / IN).toFixed(2)}")</span>`);
   if (st.reuseStack) chips.push('<span class="chip flip">Uses the longer stack already in the brake</span>');
   if (b.shift) chips.push(`<span class="chip flip">Slide part to the ${b.shift} end of the tools${b.layout && b.layout.pref ? ' (bent flange clears the die)' : ''}</span>`);
   chips.push(b.fingerPos === 'toe' ? '<span class="chip flip">Short flange: use the gauge\u2019s lower edge</span>' : '<span class="chip">Flange reaches the gauge\u2019s upper edge: use it</span>');
@@ -1486,6 +1513,10 @@ function stepHTML(st, label) {
   const notes = [];
   if (st.gauge) notes.push(`<b>Gauge retract:</b> ${gaugeAdvice(st, false)}`);
   if (b.shift) notes.push(`<b>Part position:</b> Slide the part to the ${b.shift} end of the tooling so the formed flange clears the die.`);
+  if (!st.ev.dieStack && Math.abs(dieOffMm) > 0.5) {
+    const dDir = dieOffMm > 0 ? 'right' : 'left', pDir = dieOffMm > 0 ? 'left' : 'right';
+    notes.push(`<b>Punch / die offset:</b> Shift the die ${(Math.abs(dieOffMm) / IN).toFixed(2)}" ${dDir} of the punch (punch overhangs ${pDir}; die overhangs ${dDir}).`);
+  }
   if (b.split) notes.push(`<b>Tool blocks:</b> ${b.toolBlocks.length} separate blocks, one under each flange (leave gap open).`);
   if (b.fingersLevel) notes.push('<b>Fingers:</b> Both on the wide straight edge so the narrow tab passes beside them.');
   if (b.fingersMoved) notes.push('<b>Fingers moved off centre:</b> Set as shown in brake view; keep adjacent flanges off the finger.');
@@ -1493,14 +1524,16 @@ function stepHTML(st, label) {
   const ovOff = Number(partOv.fingerOffset || b.fingerOffset || 0);
   const ovPos = partOv.fingerPos || 'auto';
   const ovFlip = (partOv.flip === 0 || partOv.flip === 1) ? partOv.flip : 'auto';
+  const ovPunch = partOv.punchId || '';
   const fi = ev.flipInfo || {};
   const flipLbl = fl => { const r = fi[fl] && fi[fl].R; return r ? `${fl + 1} (${(r / IN).toFixed(2)}")` : `Side ${fl + 1}`; };
   const curStackParts = ev.stack && !ev.stack.split ? ev.stack.parts : null;
   const ovStackStr = partOv.stack ? partOv.stack.join('+') : '';
   const altList = (ev.altStacks || []).slice();
   if (ovStackStr && !altList.some(a => a.join('+') === ovStackStr)) altList.unshift(partOv.stack);
-  const showOvr = !S.unfold && (ev.ok || ev.forcedOverrideStack || ev.forcedFlip != null);
+  const showOvr = !S.unfold && (ev.ok || ev.forcedOverrideStack || ev.forcedFlip != null || ev.forcedPunch != null);
   const ovrHtml = showOvr ? `<div class="step-ovr" data-gid="${st.gid}">
+    <div class="step-ovr-row"><label>Punch</label><select class="ov-punch" data-gid="${st.gid}"><option value="">Auto${!ovPunch && b.punch ? ' (' + String(b.punch.name).replace(/&/g, '&amp;').replace(/</g, '&lt;') + ')' : ''}</option>${S.cfg.punches.map(p => `<option value="${p.id}"${ovPunch === p.id ? ' selected' : ''}>${String(p.name).replace(/&/g, '&amp;').replace(/</g, '&lt;')}</option>`).join('')}</select></div>
     <div class="step-ovr-row"><label>Tool stack</label><select class="ov-stack" data-gid="${st.gid}"><option value="">Auto${curStackParts && !ovStackStr ? ' (' + curStackParts.map(x => x + '"').join('+') + ')' : ''}</option>${altList.map(ps => `<option value="${ps.join(',')}"${ovStackStr === ps.join('+') ? ' selected' : ''}>${ps.map(x => x + '"').join(' + ')} = ${ps.reduce((a, b) => a + b, 0).toFixed(2).replace(/\.?0+$/, '')}"</option>`).join('')}</select></div>
     <div class="step-ovr-row"><label>Gauge side</label><div class="mini-seg" role="group" aria-label="Gauge side override"><button type="button" class="ov-flip" data-gid="${st.gid}" data-flip="auto" aria-pressed="${ovFlip === 'auto'}">Auto</button><button type="button" class="ov-flip" data-gid="${st.gid}" data-flip="0" aria-pressed="${ovFlip === 0}">${flipLbl(0)}</button><button type="button" class="ov-flip" data-gid="${st.gid}" data-flip="1" aria-pressed="${ovFlip === 1}">${flipLbl(1)}</button></div></div>
     <div class="step-ovr-row"><label>Finger edge</label><div class="mini-seg" role="group" aria-label="Finger edge override"><button type="button" class="ov-pos" data-gid="${st.gid}" data-pos="auto" aria-pressed="${ovPos === 'auto'}">Auto</button><button type="button" class="ov-pos" data-gid="${st.gid}" data-pos="riser" aria-pressed="${ovPos === 'riser'}"${b.hasRiser === false ? ' disabled' : ''}>Top</button><button type="button" class="ov-pos" data-gid="${st.gid}" data-pos="toe" aria-pressed="${ovPos === 'toe'}"${b.hasToe === false ? ' disabled' : ''}>Bottom</button></div></div>
@@ -1520,6 +1553,58 @@ function stepHTML(st, label) {
       <div class="step-metric"><b>Force &amp; depth</b><span>${ev.tons.toFixed(2)} T (${(ev.tons / S.cfg.machine.tonLimit * 100).toFixed(0)}%) \u00b7 ${dep}</span></div>
     </div>${notes.length ? `<p class="step-note">${notes.join('<br>')}</p>` : ''}<div class="chips">${chips.join('')}</div>${ovrHtml}</div>`;
 }
+function printSetupSheet() {
+  const sheet = $('printSheet'), m = S.model;
+  if (!sheet || !m || !S.steps || !S.steps.length) return;
+  const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  const mat = SM.matchMaterial(S.cfg, m.t, m);
+  const peakT = S.steps.reduce((a, s) => Math.max(a, (s.ev && s.ev.tons) || 0), 0);
+  const rows = S.steps.map((st, idx) => {
+    const ev = st.ev || {}, b = ev.best || {};
+    const off = Number(b.fingerOffset || 0);
+    const ed = S.edgeDist && S.edgeDist[st.gid] != null ? S.edgeDist[st.gid] : (ev.ok ? b.R : null);
+    const flags = [];
+    if (!ev.ok) flags.push('BLOCKED: ' + ((b.reasons && b.reasons[0]) || 'collision'));
+    if (st.flipPart) flags.push('Flip over');
+    if (st.rotate) flags.push('Rotate');
+    if (st.toolChange) flags.push(st.changePunch && !st.changeDie ? 'Punch change' : !st.changePunch && st.changeDie ? 'Die change' : 'Tool change');
+    if (b.shift) flags.push(`Slide part ${b.shift}`);
+    const dieOffMm = (b.dieBlocks && b.dieBlocks.length && b.toolBlocks && b.toolBlocks.length) ? (b.dieBlocks[0].c - b.toolBlocks[0].c) : 0;
+    if (!ev.dieStack && Math.abs(dieOffMm) > 0.5) flags.push(`Die ${(Math.abs(dieOffMm) / IN).toFixed(2)}" ${dieOffMm > 0 ? 'R' : 'L'} of punch`);
+    if (b.split) flags.push(`Split (${b.toolBlocks.length} blocks)`);
+    if (st.gauge) flags.push('Retract gauge');
+    if (b.curvedContact) flags.push('Curved/corner gauge');
+    if (b.angledContact) flags.push('Sloped gauge');
+    if (b.handleDownWarn && !S.cfg.machine.handlesDown) flags.push('Clamp handles UP');
+    return `<tr${ev.ok ? '' : ' class="ps-bad"'}>
+      <td><b>${idx + 1}</b></td>
+      <td>B${st.gid + 1} · ${mang(st.angle).toFixed(0)}°</td>
+      <td>${ev.length ? esc(inch(ev.length, 2)) : '—'}</td>
+      <td>${ed ? esc(inch(ed, 3)) : '—'}</td>
+      <td>X ${esc(inch(gaugeRead(b) + off))}<br>R ${esc(inch(gaugeHeight(b)))} (${b.fingerPos === 'toe' ? 'Bottom' : 'Top'})</td>
+      <td>${esc(b.punch ? b.punch.name : '—')}<br>${esc(stackText0(ev.stack))}</td>
+      <td>${esc(ev.die ? ev.die.name : '—')}<br>${esc(stackText0(ev.dieStack || ev.stack))}${ev.dieStack ? '' : ' (same)'}</td>
+      <td>${esc(flags.join(' · ') || 'Clears tools')}</td>
+    </tr>`;
+  }).join('');
+  sheet.innerHTML = `
+    <h1>${esc(S.name || 'Part')} — Press Brake Setup Sheet</h1>
+    <div class="ps-meta">
+      <span><b>Thickness:</b> ${esc(inch(m.t, 4))} (${esc(mat ? mat.name : '—')})</span>
+      <span><b>Bends:</b> ${S.steps.length}</span>
+      <span><b>Peak force:</b> ${peakT.toFixed(2)} T</span>
+      <span><b>Tool pieces:</b> ${toolPieces()}</span>
+      <span><b>Tool changes:</b> ${S.plan.toolChanges || 0}</span>
+      <span><b>Status:</b> ${S.plan.feasible ? 'Bendable' : 'Has blocked bend(s)'}</span>
+      <span><b>Date:</b> ${esc(new Date().toLocaleDateString())}</span>
+    </div>
+    <table>
+      <thead><tr><th>Step</th><th>Bend</th><th>Len</th><th>Edge → Bend</th><th>Back Gauge</th><th>Punch / Stack</th><th>Die / Stack</th><th>Setup &amp; Flags</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    <p class="ps-foot">2046 Bend Simulator · Titan 25T setup sheet. Confirm die/punch seating, finger height, and first-article angle before production run.</p>`;
+  window.print();
+}
 function renderSteps() {
   const el = $('paneSteps'), m = S.model; if (!m) return;
   const order = S.unfold ? S.steps.slice().reverse() : S.steps;
@@ -1530,7 +1615,8 @@ function renderSteps() {
   const autoP = S.cfg.forcePunch ? '' : uniq(x => x.ev && x.ev.best && x.ev.best.punch && x.ev.best.punch.name);
   const autoD = S.cfg.forceDie ? '' : uniq(x => x.ev && x.ev.die && x.ev.die.name) || ((S.cfg.dies.find(d => d.id === mat.die) || {}).name || '');
   const toolSel = `<div class="toolsel"><label>Punch<select id="fpun"><option value="">Auto${autoP ? ' (' + autoP + ')' : ''}</option>${S.cfg.punches.map(p => `<option value="${p.id}"${S.cfg.forcePunch === p.id ? ' selected' : ''}>${p.name}</option>`).join('')}</select></label>` +
-    `<label>Die<select id="fdie"><option value="">Auto${autoD ? ' (' + autoD + ')' : ''}</option>${S.cfg.dies.map(d => `<option value="${d.id}"${S.cfg.forceDie === d.id ? ' selected' : ''}>${d.name}</option>`).join('')}</select></label></div>`;
+    `<label>Die<select id="fdie"><option value="">Auto${autoD ? ' (' + autoD + ')' : ''}</option>${S.cfg.dies.map(d => `<option value="${d.id}"${S.cfg.forceDie === d.id ? ' selected' : ''}>${d.name}</option>`).join('')}</select></label>` +
+    `<button type="button" class="btn" id="btnPrintSheet" title="Print or save PDF shop setup sheet">Print setup sheet</button></div>`;
   el.innerHTML = toolSel + (warn.length ? `<p class="note">${warn.join(' ')}</p>` : '') +
     `<div class="sum"><div><b>File</b><span>${S.name}</span></div><div><b>Thickness</b><span>${inch(m.t, 4)}</span></div><div><b>Bends</b><span>${S.steps.length}</span></div><div><b>Peak force</b><span>${tot.toFixed(2)} t</span></div></div>` +
     (S.plan.feasible ? '' : blockedNote()) +
@@ -1543,11 +1629,16 @@ function renderSteps() {
     order.map((st, k) => stepHTML(st, S.unfold ? k + 1 : st.i + 1)).join('');
   const pickTool = () => { S.cfg.forcePunch = $('fpun').value || null; S.cfg.forceDie = $('fdie').value || null; saveCfg(); toolsKey = ''; recompute(false); S.dirty = true; };
   $('fpun').onchange = pickTool; $('fdie').onchange = pickTool;
+  if ($('btnPrintSheet')) $('btnPrintSheet').onclick = printSetupSheet;
   el.querySelectorAll('.step').forEach(b => {
     b.addEventListener('click', ev => { if (ev.target.closest('.step-ovr') || ev.target.closest('.mv')) return; selectStep(+b.dataset.i); });
     b.addEventListener('keydown', ev => { if (ev.target === b && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); selectStep(+b.dataset.i); } });
   });
   el.querySelectorAll('.step-ovr').forEach(box => box.addEventListener('click', ev => ev.stopPropagation()));
+  el.querySelectorAll('.ov-punch').forEach(sel => sel.addEventListener('change', async () => {
+    const gid = +sel.dataset.gid, val = sel.value || null;
+    writeStepOverride(gid, { punchId: val }); toolsKey = ''; await recompute(false);
+  }));
   el.querySelectorAll('.ov-stack').forEach(sel => sel.addEventListener('change', async () => {
     const gid = +sel.dataset.gid, val = sel.value ? sel.value.split(',').map(Number) : null;
     writeStepOverride(gid, { stack: val }); toolsKey = ''; await recompute(false);

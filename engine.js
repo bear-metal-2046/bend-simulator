@@ -1035,12 +1035,14 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   opts = opts || {};
   const ov = cfg.stepOverrides && cfg.stepOverrides[g.id];
   const ovFlip = ov && (ov.flip === 0 || ov.flip === 1) ? ov.flip : null;
+  const ovPunch = ov && ov.punchId && cfg.punches.some(p => p.id === ov.punchId) ? ov.punchId : null;
+  const effForcePunch = ovPunch || cfg.forcePunch;
   const mat = SM.matchMaterial(cfg, m.t, m) || cfg.materials[1];
   const die = cfg.dies.find(d => d.id === (cfg.forceDie || mat.die)) || cfg.dies.find(d => d.id === mat.die) || cfg.dies[0];
   const mach = cfg.machine, vl = opts.sample || (m.sample = m.sample || SM.collisionSample(m, 500));
   const thetaDeg = g.theta * R2D;
   let Ltot = 0; g.edges.forEach(e => { for (const pc of (e.pieces || [e.piece])) Ltot += pc.inner.zmax - pc.inner.zmin; });
-  const out = { ok: false, options: [], mat, die, length: Ltot, forcedFlip: ovFlip };
+  const out = { ok: false, options: [], mat, die, length: Ltot, forcedFlip: ovFlip, forcedPunch: ovPunch };
   const tons = 1.42 * cfg.uts * m.t * m.t * Ltot / die.v / 8896.44; out.tons = tons;   // air-bend estimate
   const dieCP = getDieCompiled(die), dieP = dieCP.pts;
   const springDeg = mat.springback || 0, samples = [0, 0.25, 0.5, 0.75, 1.0].concat(springDeg ? [1 + springDeg / thetaDeg] : []);
@@ -1192,7 +1194,7 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   // They get the heavy duty punch, and the 88 deg gooseneck when the heavy duty cannot clear (no gooseneck has the 0.125" tip; the 88 is the best fit)
   const heavyPart = (g.r || 0) >= 2.5 || (!!m.fieldPart && Math.abs(m.t - 3.175) < 0.25 && (g.r || 0) >= 2.0);
   // the pieces both the die and the punch most likely to be used have on hand: stacks are made from these
-  const prefPunch = (cfg.forcePunch && cfg.punches.find(p => p.id === cfg.forcePunch)) || cfg.punches.find(p => heavyPart ? p.heavy : (p.primary && !p.heavy)) || cfg.punches[0];
+  const prefPunch = (effForcePunch && cfg.punches.find(p => p.id === effForcePunch)) || cfg.punches.find(p => heavyPart ? p.heavy : (p.primary && !p.heavy)) || cfg.punches[0];
   const pool = SM.poolIntersect(SM.poolFor(cfg, die), SM.poolFor(cfg, prefPunch)); out.pool = pool;
   const natural = forced || opts.base || SM.toolStack(cfg, span, pool);
   let stack = natural, dieStackF = null;
@@ -1883,24 +1885,30 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
           const nb = Math.ceil((x1 - x0) / bin) + 1, prof = new Array(nb).fill(-1e9);
           for (let i = 0; i < nP; i++) { const k = Math.round((xs[i] - x0) / bin); if (ys[i] > prof[k]) prof[k] = ys[i]; }
           const rMax = half + gap;
-          const profMat = new Int32Array(nb + 1), profObs = new Int32Array(nb + 1);
           const place = (y, minO, oneFinger) => {
+            const stArr = new Uint8Array(nb);
             for (let k = 0; k < nb; k++) {
               const pk = prof[k];
-              profMat[k + 1] = profMat[k] + (pk >= y - 0.5 && pk <= y + 0.5 ? 1 : 0);
-              profObs[k + 1] = profObs[k] + (pk > y + 0.5 ? 1 : 0);
+              if (pk < -1e8) continue;
+              if (pk > y + 0.5) stArr[k] = 2;
+              else if (pk >= y - 0.5) stArr[k] = 1;
             }
-            const invBin = 1 / bin;
-            const cs = [], ovs = [];
-            for (let fx = x0 - half; fx <= x1 + half; fx += 2) {
-              let k0 = Math.ceil((fx - rMax - x0) * invBin - 1e-9); if (k0 < 0) k0 = 0;
-              let k1 = Math.floor((fx + rMax - x0) * invBin + 1e-9); if (k1 >= nb) k1 = nb - 1;
-              if (k0 <= k1 && profObs[k1 + 1] - profObs[k0] > 0) continue;
-              let o0 = Math.ceil((fx - half - x0) * invBin - 1e-9); if (o0 < 0) o0 = 0;
-              let o1 = Math.floor((fx + half - x0) * invBin + 1e-9); if (o1 >= nb) o1 = nb - 1;
-              const ov = o0 <= o1 ? (profMat[o1 + 1] - profMat[o0]) * bin : 0;
-              if (ov >= minO) { cs.push(fx); ovs.push(ov); }
-            }
+            const ovAt = fx => {
+              let ov = 0;
+              let k0 = Math.floor((fx - rMax - x0) / bin); if (k0 < 0) k0 = 0;
+              let k1 = Math.ceil((fx + rMax - x0) / bin); if (k1 >= nb) k1 = nb - 1;
+              let o0 = Math.floor((fx - half - x0) / bin); if (o0 < k0) o0 = k0;
+              let o1 = Math.ceil((fx + half - x0) / bin); if (o1 > k1) o1 = k1;
+              for (let k = k0; k <= k1; k++) {
+                const st = stArr[k];
+                if (!st) continue;
+                const x = x0 + k * bin;
+                if (st === 2 && Math.abs(x - fx) <= rMax) return -1;
+                if (st === 1 && k >= o0 && k <= o1 && Math.abs(x - fx) <= half) ov += bin;
+              }
+              return ov >= minO ? ov : -1;
+            };
+            const cs = [], ovs = []; for (let fx = x0 - half; fx <= x1 + half; fx += 2) { const ov = ovAt(fx); if (ov >= 0) { cs.push(fx); ovs.push(ov); } }
             if (!cs.length) return null;
             const a = cs[0], b = cs[cs.length - 1];
             if (!oneFinger && b - a >= fwid) return { fingers: [a + Math.min(25.4, (b - a - fwid) / 4), b - Math.min(25.4, (b - a - fwid) / 4)], spread: b - a, ov: Math.max(...ovs) };
@@ -2050,7 +2058,7 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   // allowed in auto; a punch is only usable when its own pieces can make the punch stack
   const canStack = pu => { const st = stack; if (!st) return true; const parts = st.split ? [].concat(...st.split) : st.parts;
     if (!SM.poolHas(SM.poolFor(cfg, pu), parts)) return false; const ds = dieStackF || st; return SM.poolHas(SM.poolFor(cfg, die), ds.split ? [].concat(...ds.split) : ds.parts); };
-  let plist = cfg.forcePunch && cfg.punches.some(p => p.id === cfg.forcePunch) ? cfg.punches.filter(p => p.id === cfg.forcePunch)
+  let plist = effForcePunch && cfg.punches.some(p => p.id === effForcePunch) ? cfg.punches.filter(p => p.id === effForcePunch)
     // heavy-radius parts: heavy duty first, then its fallback (88 deg gooseneck), then the goosenecks used when needed (85 deg extreme)
     : cfg.punches.filter(p => heavyPart ? (p.heavy || p.heavyAlt || (p.throat && p.auto !== false && !p.primary)) : (p.auto !== false && !p.heavy)).sort((a, b) => (a.heavy ? 0 : a.heavyAlt ? 1 : 2) - (b.heavy ? 0 : b.heavyAlt ? 1 : 2));
   if (!plist.length) plist = cfg.punches.filter(p => p.primary);
@@ -2061,7 +2069,7 @@ SM.evaluateBend0 = function (m, cfg, g, formed, opts) {
   const sc = o => (o.punch.penalty || 0) + (o.layoutPen || 0) + (o.foldedContact ? 3 : 0) + (o.punch.reliefBack ? 0.01 : 0);
   // last resort: every other punch in the library (even ones normally used only when picked), so a part that can be made is never
   // reported as blocked just because it needs an unusual punch; such a choice is flagged on the step card and costs more in the plan
-  const restP = cfg.forcePunch ? [] : cfg.punches.filter(p => !plist0.includes(p) && canStack(p)).sort((a, b) => (a.penalty || 0) - (b.penalty || 0)).map(p => Object.assign({}, p, { fallback: true, penalty: (p.penalty || 0) + 10 }));
+  const restP = effForcePunch ? [] : cfg.punches.filter(p => !plist0.includes(p) && canStack(p)).sort((a, b) => (a.penalty || 0) - (b.penalty || 0)).map(p => Object.assign({}, p, { fallback: true, penalty: (p.penalty || 0) + 10 }));
   plist = plist.concat(restP);
   const tiers = [
     l => l.kind === 'single' && (l.pref || (!l.shift && !l.demote)),
@@ -2242,7 +2250,9 @@ SM.setupKey = function (e) {
   return (b.punch ? b.punch.id + (b.punch.throat && b.punch.reliefBack ? '~back' : '') : '') + ':' + ps + '||' + (e.die ? e.die.id : '') + ':' + ds;
 };
 SM.TOOL_CHANGE_COST = 6;   // a tool change costs more than turning the part over (3) or rotating it (1)
-SM.planSequence0 = function (m, cfg, onProgress, fixed) {
+SM.planSequence0 = function (m, cfg, onProgress, fixed, dpOpts) {
+  const onlyRootGi = dpOpts && Number.isInteger(dpOpts.rootGi) ? dpOpts.rootGi : null;
+  const rawOnly = !!(dpOpts && dpOpts.rawOnly);
   const n = m.groups.length, memo = new Map(), evalMemo = new Map();
   const formedOf = S => { const f = new Set(); m.groups.forEach(g => { if (S & (1 << g.id)) f.add(g.id); }); return f; };
   const ev = (S, gi) => { const k = S + ':' + gi; if (!evalMemo.has(k)) evalMemo.set(k, SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S))); return evalMemo.get(k); };
@@ -2334,6 +2344,7 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
     }
     let bestR = { cost: 1e17, next: null, e: null, minG: -1 }, anyPruned = false;
     for (let gi = 0; gi < n; gi++) {
+      if (S === 0 && onlyRootGi !== null && gi !== onlyRootGi) continue;
       if (S & (1 << gi) || !allowed(S, gi)) continue;
       if (gCost + trans(last, gi) + 0.001 * gi >= bestFullCost + 1e-7) { anyPruned = true; continue; }
       const optsList = options(S, gi, key);
@@ -2352,11 +2363,13 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
   };
   const order = [], evs = []; let S = 0, last = -1, key = null, curG = 0;
   const r0 = solve(0, -1, null, 0);
+  if (r0.next == null) return rawOnly ? { order: [], evs: [], cost: 1e17 } : finish([], [], 1e17, false);
   while (S !== full) {
     const r = solve(S, last, key, curG);
     curG += trans(last, r.next) + toolC(key, r.e.key) + penOf(r.e, S, r.next) + 0.001 * r.next;
     order.push(r.next); evs.push(r.e); S |= 1 << r.next; last = r.next; key = r.e.key;
   }
+  if (rawOnly) return { order, evs, cost: r0.cost };
   return finish(order, evs, r0.cost, false);
 };
 
@@ -2448,7 +2461,7 @@ SM.beamEvalSlice = function (m, cfg, beamSlice, stacks, keyStacksArr, fixed) {
   }
   return { cands: [...nxt.values()].sort((a, b) => a.cost - b.cost).slice(0, 12), keyStacks: [...keyStacks.entries()] };
 };
-SM.finishBeamPlan = function (m, cfg, order, evs, cost) {
+SM.finishBeamPlan = function (m, cfg, order, evs, cost, approximate) {
   const steps = [];
   order.forEach((gi, i) => { steps.push({ group: gi, formedBefore: new Set(order.slice(0, i)), eval: evs[i] }); });
   steps.forEach(q => {
@@ -2467,7 +2480,7 @@ SM.finishBeamPlan = function (m, cfg, order, evs, cost) {
       if (e0 && e0.reuseFail && e0.reuseFail[pst.parts.join('+')]) q.changeWhy = { stack: pst.parts, reason: e0.reuseFail[pst.parts.join('+')] };
     }
   });
-  return { order, steps, cost, feasible: steps.every(q => q.eval.ok), toolChanges: changes, approximate: true };
+  return { order, steps, cost, feasible: steps.every(q => q.eval.ok), toolChanges: changes, approximate: approximate !== false };
 };
 
 SM.R2D = R2D; SM.D2R = D2R;
