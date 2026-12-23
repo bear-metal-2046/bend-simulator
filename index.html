@@ -91,8 +91,14 @@ select.btn { padding-right: 6px; max-width: 100%; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 .drop { position: fixed; z-index: 50; inset: 0; display: none; place-items: center; background: color-mix(in srgb, var(--vp) 82%, transparent); border: 2px dashed var(--accent); font: 600 22px var(--f-display); letter-spacing: .06em; text-transform: uppercase; }
 .drop.on { display: grid; }
-.loading { position: absolute; inset: 0; display: grid; place-items: center; font: 500 13px var(--f-mono); color: var(--muted); }
+.loading { position: absolute; z-index: 20; inset: 0; display: grid; place-items: center; padding: 18px; background: color-mix(in srgb, var(--vp) 82%, transparent); font: 500 13px var(--f-mono); color: var(--muted); }
 .loading[hidden] { display: none; }
+.loading-card { width: min(440px, 100%); display: grid; gap: 10px; padding: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 30px #0005; }
+.loading progress { width: 100%; height: 8px; border: 0; border-radius: 99px; overflow: hidden; accent-color: var(--accent); }
+.loading progress::-webkit-progress-bar { background: var(--line); border-radius: 99px; }
+.loading progress::-webkit-progress-value { background: var(--accent); border-radius: 99px; transition: width 120ms linear; }
+.loading progress::-moz-progress-bar { background: var(--accent); border-radius: 99px; }
+.loading-detail { font-size: 11px; }
 
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; background: var(--panel); border-top: 1px solid var(--line); }
 .bar .btn { padding: 6px 10px; min-width: 40px; }
@@ -261,7 +267,13 @@ td:first-child, th:first-child { padding-left: 0; }
         </div>
         <div class="readout" id="readout"></div>
         <div class="drop" id="drop">Drop your STEP file to open it</div>
-        <div class="loading" id="loading">Loading CAD kernel&#x2026;</div>
+        <div class="loading" id="loading" role="status" aria-live="polite">
+          <div class="loading-card">
+            <div id="loadingText">Loading CAD kernel&#x2026;</div>
+            <progress id="planProgress" max="100" value="0" hidden aria-label="Estimated bend-planning progress"></progress>
+            <div class="loading-detail" id="planProgressText" hidden></div>
+          </div>
+        </div>
       </div>
       <div class="bar">
         <button class="btn" id="bPrev" aria-label="Previous step">&#9664;&#9664;</button>

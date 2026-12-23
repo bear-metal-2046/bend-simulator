@@ -42,12 +42,12 @@ function loadCfg() { let s = null; try { s = JSON.parse(localStorage.getItem('ti
 function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S.cfg)); } catch (e) {} }
 
 let drawingTab = null;
-const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null };
+const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null, planWorker: null, planResolve: null, planRequest: 0, planProgress: 0 };
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
 let renderer;
-try { renderer = new THREE.WebGLRenderer({ antialias: true }); } catch (e) { $('loading').hidden = false; $('loading').textContent = 'The 3D view needs WebGL. Turn on hardware acceleration in your browser settings, then reload.'; throw e; }
+try { renderer = new THREE.WebGLRenderer({ antialias: true }); } catch (e) { $('loading').hidden = false; $('loadingText').textContent = 'The 3D view needs WebGL. Turn on hardware acceleration in your browser settings, then reload.'; throw e; }
 renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
 vp.insertBefore(renderer.domElement, vp.firstChild);
 const scene = new THREE.Scene();
@@ -147,7 +147,7 @@ async function openBuffer(u8, name, remember) {
   try {
     setStatus('Reading ' + name + ' and planning the bends with the fewest tool setups\u2026 (can take up to half a minute for big parts)');
     await new Promise(r => setTimeout(r, 30));
-    const ok = loadMesh(parseStep(u8), name);
+    const ok = await loadMesh(parseStep(u8), name);
     if (ok && remember) Recent.add(name, u8);
   } catch (e) { showError(e.message || String(e)); }
 }
@@ -176,7 +176,34 @@ const Recent = (() => {
     render
   };
 })();
-function setStatus(t) { $('loading').hidden = false; $('loading').textContent = t; }
+function setStatus(t) {
+  $('loading').hidden = false;
+  $('loadingText').textContent = t;
+  $('planProgress').hidden = true;
+  $('planProgressText').hidden = true;
+}
+function setPlanProgress(fraction, details) {
+  if (details && details.pass !== S.planPass) { S.planPass = details.pass; S.planProgress = 0; }
+  const value = Math.max(S.planProgress, Math.min(99, Math.round(fraction * 100)));
+  S.planProgress = value;
+  $('planProgress').value = value;
+  $('planProgress').hidden = false;
+  $('planProgressText').hidden = false;
+  const label = details && details.phase === 'prepare'
+    ? `Preparing bend ${details.done} of ${details.total}`
+    : details && details.phase === 'beam'
+    ? `Beam search: step ${details.depth} of ${details.total}`
+    : details && details.scope === 'planned-tool-check'
+      ? 'Checking planned tool lengths'
+      : details && (details.phase === 'finish' || details.phase === 'complete')
+        ? 'Finishing this search'
+        : 'Searching bend orders';
+  const count = details && (details.phase === 'dp' || details.phase === 'beam') && Number.isFinite(details.explored)
+    ? ` \u00b7 ${details.explored.toLocaleString()} ${details.phase === 'beam' ? 'candidates' : 'states'} explored`
+    : '';
+  const pass = details && details.pass ? ` \u00b7 search ${details.pass}` : '';
+  $('planProgressText').textContent = `Approx. ${value}% of this search${pass} \u00b7 ${label}${count}`;
+}
 function showError(msg) {
   $('loading').hidden = true;
   $('paneSteps').innerHTML = `<p class="note bad">${msg}</p><p class="hint">Use a STEP file of the folded part as a solid body (AP203/AP214/AP242). Flat patterns and surface models will not work.</p>`;
@@ -184,16 +211,15 @@ function showError(msg) {
 }
 
 /* ---------------- model ---------------- */
-function loadMesh(mesh, name) {
+async function loadMesh(mesh, name) {
   const model = SM.analyze(mesh, S.cfg);
   if (!model.ok) { showError(model.error); return false; }
   S.name = name; S.model = model; S.mesh0 = mesh;
   { const nm = String(name || '').replace(/\.(stp|step)$/i, ''); $('ptagName').textContent = nm; $('ptag').title = String(name || ''); $('ptag').hidden = !nm; }
   // FIRST field elements (GE-xxxxx files): 0.125" sheet with a 0.125" radius, made with the heavy duty punch and the 88 deg gooseneck
   model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(name || '').trim());
-  buildGeometry(); recompute(true);
-  $('loading').hidden = true;
-  return true;
+  buildGeometry();
+  return await recompute(true);
 }
 /* Bend order chosen by the shop. PROVEN_ORDERS ships with the site (orders the team has run on the brake);
  * an order set with the arrows on the Steps tab is saved per part name in this browser and wins over both. */
@@ -222,7 +248,124 @@ function setBendTool(gid, key, val) {
 }
 /* The machine is programmed with the included angle between the two legs: flat sheet = 180 degrees, a right-angle flange = 90, a 45 degree bend = 135 */
 const mang = d => 180 - d;
-function recompute(fresh) {
+function orderOptions() {
+  const saved = readTools()[partKey(S.name)], out = {};
+  for (let n = 1; n <= 32; n++) {
+    const choice = savedOrder(n);
+    let order = choice.order;
+    if (!order && saved && saved.n === n && Array.isArray(saved.order) && saved.order.length === n) order = saved.order;
+    out[n] = { order, src: choice.src, bendTools: bendTools(n) };
+  }
+  return out;
+}
+function cloneForWorker(value, seen = new WeakMap(), transfers = []) {
+  if (typeof value === 'function') return undefined;
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (value instanceof ArrayBuffer) {
+    const copy = value.slice(0);
+    seen.set(value, copy); transfers.push(copy);
+    return copy;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const buffer = cloneForWorker(value.buffer, seen, transfers);
+    const copy = value instanceof DataView
+      ? new DataView(buffer, value.byteOffset, value.byteLength)
+      : new value.constructor(buffer, value.byteOffset, value.length);
+    seen.set(value, copy);
+    return copy;
+  }
+  if (value instanceof Map) {
+    const copy = new Map(); seen.set(value, copy);
+    value.forEach((v, k) => copy.set(cloneForWorker(k, seen, transfers), cloneForWorker(v, seen, transfers)));
+    return copy;
+  }
+  if (value instanceof Set) {
+    const copy = new Set(); seen.set(value, copy);
+    value.forEach(v => copy.add(cloneForWorker(v, seen, transfers)));
+    return copy;
+  }
+  if (Array.isArray(value)) {
+    const copy = []; seen.set(value, copy);
+    value.forEach((v, i) => { copy[i] = cloneForWorker(v, seen, transfers); });
+    return copy;
+  }
+  const copy = Object.create(Object.getPrototypeOf(value)); seen.set(value, copy);
+  Object.keys(value).forEach(k => { if (typeof value[k] !== 'function') copy[k] = cloneForWorker(value[k], seen, transfers); });
+  return copy;
+}
+function runPlanner(request) {
+  if (S.planWorker) {
+    S.planWorker.terminate();
+    if (S.planResolve) S.planResolve(null);
+    S.planWorker = S.planResolve = null;
+  }
+  const id = ++S.planRequest;
+  S.planProgress = 0;
+  S.planPass = 0;
+  setStatus('Searching bend orders\u2026');
+  $('planProgress').value = 0;
+  $('planProgress').hidden = false;
+  $('planProgressText').hidden = false;
+  $('planProgressText').textContent = 'Starting planner';
+
+  const runSynchronously = () => {
+    try {
+      const plan = SM.planWithSplits(request.model, request.config, null, request.fixed, n => request.orderOptions[n] || {});
+      let plannedPlan = null, plannedError = null;
+      if (request.plannedConfig && !plan.feasible) {
+        try { plannedPlan = SM.planSequence(request.model, request.plannedConfig, null, request.fixed); }
+        catch (error) { plannedError = error && error.message ? error.message : String(error); }
+      }
+      return { model: request.model, plan, plannedPlan, plannedError };
+    } catch (error) {
+      setStatus('Could not plan bends: ' + (error.message || String(error)));
+      return null;
+    }
+  };
+  return new Promise(resolve => {
+    let worker;
+    try { worker = new Worker(new URL('./planner-worker.js', import.meta.url)); }
+    catch (error) {
+      setStatus('Using the main thread because the planner worker could not start.');
+      resolve(runSynchronously());
+      return;
+    }
+    S.planWorker = worker;
+    S.planResolve = resolve;
+    const finish = result => {
+      if (S.planResolve === resolve) S.planResolve = null;
+      resolve(result);
+    };
+    const fail = message => {
+      worker.terminate();
+      if (S.planWorker === worker) S.planWorker = null;
+      if (id === S.planRequest) setStatus('Could not plan bends: ' + message);
+      finish(null);
+    };
+    worker.onmessage = ({ data }) => {
+      if (data.id !== id || id !== S.planRequest) return;
+      if (data.type === 'progress') { setPlanProgress(data.fraction, data.details); return; }
+      if (data.type === 'error') { fail(data.message); return; }
+      worker.terminate();
+      if (S.planWorker === worker) S.planWorker = null;
+      finish(data);
+    };
+    worker.onerror = event => fail(event.message || 'The worker stopped unexpectedly.');
+    setTimeout(() => {
+      if (id !== S.planRequest) { finish(null); return; }
+      try {
+        const transfers = [], model = cloneForWorker(request.model, new WeakMap(), transfers);
+        worker.postMessage(Object.assign({ id }, request, { model }), transfers);
+      } catch (error) { fail(error.message || String(error)); }
+    }, 0);
+  });
+}
+async function recompute(fresh) {
+  try { return await recomputeImpl(fresh); }
+  catch (error) { setStatus('Could not plan bends: ' + (error.message || String(error))); return false; }
+}
+async function recomputeImpl(fresh) {
   S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });   // goosenecks fixed one way round in Setup (auto: the planner picks per bend)
   const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
   SM.buildKinematics(m, mat.k);
@@ -232,18 +375,25 @@ function recompute(fresh) {
   const cfgP = Object.assign({}, S.cfg, { bendTools: bendTools(m.groups.length) });
   // a line of bends that an earlier bend has moved off one line (e.g. a side flange cut by a kink) is bent one piece at a time when
   // that is the only way to make the part: the pieces then count as separate bends, and orders and tools saved for that count apply
-  S.plan = SM.planWithSplits(m, cfgP, null, so.order, n => { const s2 = savedOrder(n); let ord = s2.order;
-    if (!ord) { const r = readTools()[partKey(S.name)]; if (r && r.n === n && Array.isArray(r.order) && r.order.length === r.n) ord = r.order; }
-    return { order: ord, src: s2.src, bendTools: bendTools(n) }; });
+  const needsPlannedCheck = !S.cfg.usePlanned && S.cfg.plannedSegments && S.cfg.plannedSegments.length;
+  const result = await runPlanner({
+    model: m, config: cfgP, fixed: so.order, orderOptions: orderOptions(),
+    plannedConfig: needsPlannedCheck ? Object.assign({}, cfgP, { usePlanned: true }) : null
+  });
+  if (!result) return false;
+  S.model = result.model;
+  S.plan = result.plan;
   if (S.plan.splitGroups) S.orderSrc = S.plan.orderSrc;
   // blocked with today's tooling: would the back-ordered sizes fix it? (tells designers whether it is the part or the tools)
   S.plannedFix = false;
   S.plannedLens = [];
-  if (!S.plan.feasible && !S.cfg.usePlanned && S.cfg.plannedSegments && S.cfg.plannedSegments.length) { try { const pp = SM.planSequence(m, Object.assign({}, cfgP, { usePlanned: true }), null, so.order); S.plannedFix = pp.feasible;
-    if (pp.feasible) { const own = new Set(S.cfg.dies.concat(S.cfg.punches).flatMap(t => (t.segments || S.cfg.segments)).map(x => (+x).toFixed(2))); S.plannedLens = [...new Set(pp.steps.flatMap(st => [].concat((st.eval.stack && st.eval.stack.parts) || [], (st.eval.dieStack && st.eval.dieStack.parts) || [])).map(x => (+x).toFixed(2)).filter(x => !own.has(x)))].map(Number).sort((a, b) => a - b); } } catch (e) {} }
-  S.flat = SM.flatInfo(m);
+  const pp = result.plannedPlan;
+  if (pp) { S.plannedFix = pp.feasible;
+    if (pp.feasible) { const own = new Set(S.cfg.dies.concat(S.cfg.punches).flatMap(t => (t.segments || S.cfg.segments)).map(x => (+x).toFixed(2))); S.plannedLens = [...new Set(pp.steps.flatMap(st => [].concat((st.eval.stack && st.eval.stack.parts) || [], (st.eval.dieStack && st.eval.dieStack.parts) || [])).map(x => (+x).toFixed(2)).filter(x => !own.has(x)))].map(Number).sort((a, b) => a - b); } }
+  if (result.plannedError) console.error('Could not check planned tool lengths:', result.plannedError);
+  S.flat = SM.flatInfo(S.model);
   S.steps = S.plan.steps.map((st, i) => {
-    const g = m.groups[st.group], ev = st.eval, b = ev.best, prev = i ? m.groups[S.plan.steps[i - 1].group] : null;
+    const g = S.model.groups[st.group], ev = st.eval, b = ev.best, prev = i ? S.model.groups[S.plan.steps[i - 1].group] : null;
     return { i, gid: st.group, g, gauge: st.gauge || null, angle: g.theta * R2D, ev, b, formedBefore: st.formedBefore, toolChange: !!st.toolChange, changePunch: !!st.changePunch, changeDie: !!st.changeDie, changeWhy: st.changeWhy || null, reuseStack: !!ev.forcedStack, flipPart: !!prev && prev.dir !== g.dir, rotate: !!prev && Math.abs(SM.math.dot(prev.axis, g.axis)) < 0.999 };
   });
   edgeDists();
@@ -251,6 +401,8 @@ function recompute(fresh) {
   S.stepIdx = clamp(S.stepIdx, 0, S.steps.length - 1);
   renderSteps(); renderSetup(); applyAll(); updateBar();
   if (drawingTab) drawingTab.invalidate();
+  $('loading').hidden = true;
+  return true;
 }
 function buildGeometry() {
   const m = S.model, nV = m.nV;
@@ -745,7 +897,7 @@ function renderSteps() {
   el.querySelectorAll('.gxrr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, x.dataset.k, null); renderSteps(); applyAll(); S.dirty = true; };
     x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   el.querySelectorAll('.bselr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); const gid = +x.dataset.g; setBendTool(gid, x.dataset.k, null);
-      toolsKey = ''; recompute(false); const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); S.dirty = true; };
+      toolsKey = ''; recompute(false).then(ok => { if (!ok) return; const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); S.dirty = true; }); };
     x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   el.querySelectorAll('.gmr').forEach(x => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); setBendTool(+x.dataset.g, 'move', null); renderSteps(); applyAll(); S.dirty = true; };
     x.addEventListener('click', go); x.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
@@ -753,9 +905,9 @@ function renderSteps() {
   el.querySelectorAll('.bsel').forEach(x => { x.addEventListener('click', ev => ev.stopPropagation());
     x.addEventListener('change', () => { const gid = +x.dataset.g, i = S.steps.findIndex(q => q.gid === gid); const kk = x.dataset.k, L = S.stackOpts && S.stackOpts[gid + kk], val = /stack$/.test(kk) ? (x.value !== '' && L && L[+x.value] ? { parts: L[+x.value].parts, length: L[+x.value].length, gap: L[+x.value].gap || 0 } : null) : (x.value || null);
       setBendTool(gid, kk, val);
-      toolsKey = ''; recompute(false); const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); else if (i >= 0) selectStep(i); S.dirty = true; }); });
+      toolsKey = ''; recompute(false).then(ok => { if (!ok) return; const k = S.steps.findIndex(q => q.gid === gid); if (k >= 0) selectStep(k); else if (i >= 0) selectStep(i); S.dirty = true; }); }); });
   const moveStep = (i, d) => { const j = i + d; if (j < 0 || j >= S.steps.length) return; const ord = S.plan.order.slice(); [ord[i], ord[j]] = [ord[j], ord[i]];
-    writeOrder({ n: ord.length, order: ord }); toolsKey = ''; S.stepIdx = j; recompute(false); selectStep(j); };
+    writeOrder({ n: ord.length, order: ord }); toolsKey = ''; S.stepIdx = j; recompute(false).then(ok => { if (ok) selectStep(j); }); };
   el.querySelectorAll('.mv[data-mv]').forEach(b => { const go = ev => { ev.stopPropagation(); ev.preventDefault(); if (b.getAttribute('aria-disabled') !== 'true') moveStep(+b.dataset.i, +b.dataset.mv); };
     b.addEventListener('click', go); b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   if ($('ordReset')) $('ordReset').onclick = () => { writeOrder(S.orderSrc === 'proven' ? { n: S.steps.length, off: true } : null); toolsKey = ''; recompute(false); };
@@ -931,8 +1083,8 @@ Recent.init();
 initKernel().then(() => libReady).then(() => {
   fetch(DEFAULT_PART.file).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
     .then(buf => { if (!S.model) openBuffer(new Uint8Array(buf), DEFAULT_PART.name); })
-    .catch(() => { $('loading').textContent = 'Open a STEP file (or drop one here) to start.'; });
-}).catch(e => { $('loading').textContent = 'Could not start the CAD kernel: ' + e.message; });
+    .catch(() => { setStatus('Open a STEP file (or drop one here) to start.'); });
+}).catch(e => { setStatus('Could not start the CAD kernel: ' + e.message); });
 window.__S = S;
 
 // Readings over the 3D view can be hidden to see more of the brake; remembered per browser
