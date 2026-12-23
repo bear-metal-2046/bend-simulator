@@ -1292,12 +1292,15 @@ SM.setupKey = function (e) {
 SM.TOOL_CHANGE_COST = 6;   // a tool change costs more than turning the part over (3) or rotating it (1)
 SM.planSequence0 = function (m, cfg, onProgress, fixed) {
   const n = m.groups.length, memo = new Map(), evalMemo = new Map();
+  if (onProgress) onProgress(0, { phase: 'start' });
   const formedOf = S => { const f = new Set(); m.groups.forEach(g => { if (S & (1 << g.id)) f.add(g.id); }); return f; };
   const ev = (S, gi) => { const k = S + ':' + gi; if (!evalMemo.has(k)) evalMemo.set(k, SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S))); return evalMemo.get(k); };
   // every stack some bend needs on its own; a shorter bend can reuse a longer stack by sliding the part to one end of it
   // candidate stacks: what each bend would use on its own, plus the next-best choices (so e.g. one 4.5 in stack can serve every bend)
   const stacks = []; { const seen = new Set(), add = st => { if (st && !st.split && !seen.has(st.parts.join('+'))) { seen.add(st.parts.join('+')); stacks.push({ length: st.length, parts: st.parts, gap: st.gap || 0 }); } };
-    for (let gi = 0; gi < n; gi++) { const e = ev(0, gi); add(e.stack); if (e.span) { const l = SM.toolStacks(cfg, e.span, e.pool); if (l.length) { add(l[0]); add(l.slice().sort((a, b) => a.length - b.length || a.count - b.count)[0]); } } } stacks.sort((a, b) => a.length - b.length); }
+    for (let gi = 0; gi < n; gi++) { const e = ev(0, gi); add(e.stack); if (e.span) { const l = SM.toolStacks(cfg, e.span, e.pool); if (l.length) { add(l[0]); add(l.slice().sort((a, b) => a.length - b.length || a.count - b.count)[0]); } }
+      if (onProgress) onProgress(0.08 * (gi + 1) / n, { phase: 'prepare', done: gi + 1, total: n });
+    } stacks.sort((a, b) => a.length - b.length); }
   const fMemo = new Map(), eMemo = new Map(), keyStacks = new Map();
   const skey = st => st.parts.join('+');
   // one bend with a given stack already in the brake: shared punch+die, or only the die (punch matched to the bend), or only the punch
@@ -1353,39 +1356,66 @@ SM.planSequence0 = function (m, cfg, onProgress, fixed) {
   const allowed = (S, gi) => !fx || fx[popc(S)] === gi;
   if (n > 7) { // beam search for big parts (exact DP is exponential)
     let beam = [{ S: 0, last: -1, key: null, cost: 0, order: [], evs: [] }];
+    let explored = 0;
     for (let step = 0; step < n; step++) {
       const nxt = new Map();
-      for (const b of beam) for (let gi = 0; gi < n; gi++) {
-        if (b.S & (1 << gi) || !allowed(b.S, gi)) continue;
-        options(b.S, gi, b.key).forEach(e => {
-          const c = b.cost + trans(b.last, gi) + toolC(b.key, e.key) + penOf(e, b.S, gi) + 0.001 * gi, S2 = b.S | (1 << gi), k = S2 * 64 + gi + '|' + e.key;
-          if (!nxt.has(k) || nxt.get(k).cost > c) nxt.set(k, { S: S2, last: gi, key: e.key, cost: c, order: b.order.concat(gi), evs: b.evs.concat([e]) });
-        });
+      for (let bi = 0; bi < beam.length; bi++) {
+        const b = beam[bi];
+        for (let gi = 0; gi < n; gi++) {
+          if (!(b.S & (1 << gi)) && allowed(b.S, gi)) options(b.S, gi, b.key).forEach(e => {
+            explored++;
+            const c = b.cost + trans(b.last, gi) + toolC(b.key, e.key) + penOf(e, b.S, gi) + 0.001 * gi, S2 = b.S | (1 << gi), k = S2 * 64 + gi + '|' + e.key;
+            if (!nxt.has(k) || nxt.get(k).cost > c) nxt.set(k, { S: S2, last: gi, key: e.key, cost: c, order: b.order.concat(gi), evs: b.evs.concat([e]) });
+          });
+          if (onProgress) {
+            const fraction = (step + (bi + (gi + 1) / n) / beam.length) / n;
+            onProgress(0.08 + 0.9 * fraction, { phase: 'beam', depth: step + 1, total: n, explored });
+          }
+        }
       }
       beam = [...nxt.values()].sort((a, b) => a.cost - b.cost).slice(0, 8);
-      if (onProgress) onProgress((step + 1) / n);
     }
     const win = beam[0];
-    return finish(win.order, win.evs, win.cost, true);
+    if (onProgress) onProgress(0.99, { phase: 'finish', explored });
+    const result = finish(win.order, win.evs, win.cost, true);
+    if (onProgress) onProgress(1, { phase: 'complete', explored });
+    return result;
   }
-  const solve = (S, last, key) => {
-    const mk = S * 64 + (last + 1) + '|' + key; if (memo.has(mk)) return memo.get(mk);
-    if (S === full) { const r = { cost: 0, next: null }; memo.set(mk, r); return r; }
+  let completedWeight = 0;
+  const advance = weight => {
+    if (!onProgress) return;
+    completedWeight = Math.min(1, completedWeight + weight);
+    onProgress(0.08 + 0.9 * completedWeight, { phase: 'dp', explored: memo.size });
+  };
+  // Split each state's estimated work between its own checks and its discovered children.
+  // A memo hit immediately completes that child's share without exploring its subtree again.
+  const solve = (S, last, key, weight) => {
+    const mk = S * 64 + (last + 1) + '|' + key;
+    if (memo.has(mk)) { advance(weight); return memo.get(mk); }
+    if (S === full) { const r = { cost: 0, next: null }; memo.set(mk, r); advance(weight); return r; }
     let bestR = { cost: 1e17, next: null, e: null };
+    const remaining = n - popc(S), count = fx ? 1 : remaining;
+    const ownWeight = weight / (remaining + 1), childWeight = (weight - ownWeight) / count;
     for (let gi = 0; gi < n; gi++) {
       if (S & (1 << gi) || !allowed(S, gi)) continue;
-      for (const e of options(S, gi, key)) {
-        const sub = solve(S | (1 << gi), gi, e.key);
+      const choices = options(S, gi, key);
+      advance(ownWeight / count);
+      for (const e of choices) {
+        const sub = solve(S | (1 << gi), gi, e.key, childWeight / choices.length);
         const c = trans(last, gi) + toolC(key, e.key) + penOf(e, S, gi) + sub.cost + 0.001 * gi;
         if (c < bestR.cost - 1e-9) bestR = { cost: c, next: gi, e };
       }
     }
-    memo.set(mk, bestR); return bestR;
+    memo.set(mk, bestR);
+    return bestR;
   };
   const order = [], evs = []; let S = 0, last = -1, key = null;
-  const r0 = solve(0, -1, null);
-  while (S !== full) { const r = solve(S, last, key); order.push(r.next); evs.push(r.e); S |= 1 << r.next; last = r.next; key = r.e.key; }
-  return finish(order, evs, r0.cost, false);
+  const r0 = solve(0, -1, null, 1);
+  while (S !== full) { const r = memo.get(S * 64 + (last + 1) + '|' + key); order.push(r.next); evs.push(r.e); S |= 1 << r.next; last = r.next; key = r.e.key; }
+  if (onProgress) onProgress(0.99, { phase: 'finish', explored: memo.size });
+  const result = finish(order, evs, r0.cost, false);
+  if (onProgress) onProgress(1, { phase: 'complete', explored: memo.size });
+  return result;
 };
 
 
@@ -1439,7 +1469,7 @@ SM.planSequence = function (m, cfg, onProgress, fixed) {
   if (!heavy || used.length < 2) return r;
   const goose = used.filter(id => { const p = cfg.punches.find(q => q.id === id); return p && p.throat; });
   for (const id of goose) {
-    const r2 = SM.planSequence0(m, Object.assign({}, cfg, { forcePunch: id }), null, fixed);
+    const r2 = SM.planSequence0(m, Object.assign({}, cfg, { forcePunch: id }), onProgress, fixed);
     if (r2.feasible && (r2.toolChanges || 0) < (r.toolChanges || 0)) { r2.unifiedPunch = id; r = r2; }
   }
   return r;
