@@ -7,8 +7,9 @@ import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
 import { renderInventory, applyLibrary } from './inventory.js';
-import { buildGuidedStages, guideEntryIndex, guidedToolChanges } from './guided.mjs';
-import { brakeFrame, makePartMotion, stagingPosition, toolExchange, moveToolExchange, interpolateGauge, punchRetractProgress } from './guided-motion.mjs';
+import { buildGuidedStages, guideEntryIndex, guidedToolChanges, guidedToolLayoutChanges } from './guided.mjs';
+import { brakeFrame, makePartMotion, stagingPosition, toolExchange, moveToolExchange, describeToolLayout, matchToolLayout, moveToolLayout, interpolateGauge, punchRetractProgress } from './guided-motion.mjs';
+import { createToolLabel, createToolCallouts, toolSetupDetails } from './tool-labels.mjs';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -46,6 +47,7 @@ function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S
 let drawingTab = null;
 const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null, planWorker: null, planResolve: null, planRequest: 0, planProgress: 0 };
 const Guide = { enabled: false, stages: [], index: 0, progress: 0, started: 0, motion: null, cameraBend: null };
+let toolLabelsVisible = true;
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -55,6 +57,7 @@ renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
 vp.insertBefore(renderer.domElement, vp.firstChild);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, 1, 1, 8000); camera.up.set(0, 0, 1);
+const toolCallouts = createToolCallouts($('toolCallouts'));
 const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.dampingFactor = 0.12;
 scene.add(new THREE.HemisphereLight(0xffffff, 0x556677, 1.1));
 const k1 = new THREE.DirectionalLight(0xffffff, 1.6); k1.position.set(300, -400, 600); scene.add(k1);
@@ -694,6 +697,18 @@ function buildTools(st = S.steps[S.stepIdx]) {
     if (!b.dieBlocks) addDie(bl.c, bl.len);
     eachSeg(bl.c, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); S.punchToolMeshes.push(pm); });
   });
+  const punchDetails = toolSetupDetails(st.ev.stack, blocks);
+  const dieDetails = toolSetupDetails(st.ev.dieStack || st.ev.stack, b.dieBlocks || blocks);
+  const labelTool = (mesh, role, name, details, z) => {
+    if (!mesh) return;
+    const label = createToolLabel(role, name, details);
+    label.position.set(0, 0, z);
+    label.visible = toolLabelsVisible;
+    mesh.add(label);
+  };
+  labelTool(S.punchToolMeshes[0], 'PUNCH', b.punch.name, punchDetails, (b.punch.height || 100) * 0.6);
+  labelTool(S.dieMeshes[0], 'DIE', die.name, dieDetails, -die.height * 0.55);
+  $('toolNames').textContent = `Punch: ${b.punch.name}. ${punchDetails.join('. ')}. Die: ${die.name}. ${dieDetails.join('. ')}.`;
   // back gauge: bar + two flat-faced fingers, front faces at y = R
   
   { // the T-slot base the dies sit on (measured from the team's CAD: 2.362 in wide, 1.19 in tall, 0.5 in slot for the die tang); below it the machine is drawn as a plain block
@@ -832,6 +847,7 @@ function tick(t) {
     applyAll(); updateBar();
   }
   if (controls.update() || S.dirty) { S.dirty = false;
+    toolCallouts.update(scene, camera, vp.clientWidth, vp.clientHeight);
     // a side frame between the camera and the part (looking along the bed from outside it) is hidden so it does not block the view
     (S.frameMeshes || []).forEach(fm => { const dx = camera.position.x - fm.position.x, sd = Math.sign(fm.position.x - controls.target.x); fm.visible = !(sd * dx > 0 && Math.abs(dx) > 1.2 * Math.abs(camera.position.y - controls.target.y)); });
     catcher.visible = Look.real && grid.visible;
@@ -992,25 +1008,33 @@ function prepareGuideMotion(stage) {
   const raised = SM.brakePose(S.model, st.g, st.formedBefore, 0, st.b.flip, st.ev.die, []).innerApexZ + 26;
   const withHandles = (step, off) => ({ ...step, ev: { ...step.ev, handlesOff: !!off } });
   const changes = guidedToolChanges(previous, st);
+  const layout = guidedToolLayoutChanges(previous, st);
   const clamps = stage.kind === 'handles' || stage.kind === 'restore';
   const source = stage.kind === 'tools' ? previous : clamps ? withHandles(st, stage.kind === 'restore' || previous?.ev.handlesOff) : null;
-  let ghost = null;
-  if (source && (clamps || (stage.kind === 'tools' && (changes.punch || changes.die)))) {
+  let ghost = null, sourcePunch = null, sourceDie = null;
+  if (source && (clamps || changes.punch || changes.die || layout.punch || layout.die)) {
     toolsKey = ''; buildTools(source);
     S.punchMeshes.forEach(mesh => { mesh.position.z = raised; });
     scene.updateMatrixWorld(true);
-    ghost = { root: new THREE.Group(), punch: new THREE.Group(), die: new THREE.Group(), clamps: new THREE.Group() };
-    ghost.root.add(ghost.punch, ghost.die, ghost.clamps); scene.add(ghost.root);
-    if (clamps) S.clampMeshes.forEach(mesh => ghost.clamps.attach(mesh));
-    else {
-      if (changes.punch) S.punchToolMeshes.forEach(mesh => ghost.punch.attach(mesh));
-      if (changes.die) S.dieMeshes.forEach(mesh => ghost.die.attach(mesh));
+    if (!clamps && layout.punch && !changes.punch) sourcePunch = describeToolLayout(S.punchToolMeshes);
+    if (!clamps && layout.die && !changes.die) sourceDie = describeToolLayout(S.dieMeshes);
+    if (clamps || changes.punch || changes.die) {
+      ghost = { root: new THREE.Group(), punch: new THREE.Group(), die: new THREE.Group(), clamps: new THREE.Group() };
+      ghost.root.add(ghost.punch, ghost.die, ghost.clamps); scene.add(ghost.root);
+      if (clamps) S.clampMeshes.forEach(mesh => ghost.clamps.attach(mesh));
+      else {
+        if (changes.punch) S.punchToolMeshes.forEach(mesh => ghost.punch.attach(mesh));
+        if (changes.die) S.dieMeshes.forEach(mesh => ghost.die.attach(mesh));
+      }
     }
   }
   const handlesOff = stage.kind === 'tools' ? previous?.ev.handlesOff : ['restore', 'complete'].includes(stage.kind) ? false : st.ev.handlesOff;
   toolsKey = ''; buildTools(withHandles(st, handlesOff));
   S.punchMeshes.forEach(mesh => { mesh.position.z = raised; });
   const bases = new Map([...S.punchToolMeshes, ...S.dieMeshes, ...S.clampMeshes].map(mesh => [mesh, mesh.position.clone()]));
+  const punchLayout = sourcePunch && matchToolLayout(sourcePunch, S.punchToolMeshes);
+  const dieLayout = sourceDie && matchToolLayout(sourceDie, S.dieMeshes);
+  const layoutUnavailable = [sourcePunch && !punchLayout && 'punch', sourceDie && !dieLayout && 'die'].filter(Boolean);
   const gaugeTo = guideGaugeState(st, after ? 1 : 0);
   const gaugeFrom = after ? gaugeTo : previous ? guideGaugeState(previous, 1) : {
     ...gaugeTo, y: gaugeTo.y + 100, z: gaugeTo.z + 40
@@ -1022,7 +1046,7 @@ function prepareGuideMotion(stage) {
     sample: makePartMotion(from, to, staging, seated, {
       flip: st.flipPart, rotate: st.rotate, normal: new THREE.Vector3(...S.model.panels[S.model.root].n).normalize()
     }),
-    ghost, bases, changes, clamps, gaugeFrom, gaugeTo, sg,
+    ghost, bases, changes, clamps, punchLayout, dieLayout, layoutUnavailable, gaugeFrom, gaugeTo, sg,
     duration: stage.kind === 'bend' ? 3000 : stage.kind === 'tools' || stage.kind === 'withdraw' ? 2200 : 1800
   };
   if (Guide.cameraBend !== stage.i) {
@@ -1054,6 +1078,8 @@ function applyGuideMotion() {
     }
     if (motion.changes.punch) moveToolExchange(motion.ghost?.punch, S.punchToolMeshes, motion.bases, exchange, travel, progress);
     if (motion.changes.die) moveToolExchange(motion.ghost?.die, S.dieMeshes, motion.bases, exchange, travel, progress);
+    if (motion.punchLayout) moveToolLayout(motion.punchLayout, motion.bases, progress);
+    if (motion.dieLayout) moveToolLayout(motion.dieLayout, motion.bases, progress);
   } else if (motion.clamps) {
     if (motion.ghost) {
       motion.ghost.clamps.position.y = -80 * exchange.outgoing;
@@ -1171,6 +1197,7 @@ function renderGuide() {
   switch (stage.kind) {
     case 'tools':
       text('p', stage.i ? 'Compare this setup with the previous bend. Update the tools, stacks and layout where they differ.' : 'Review the starting tools and their layout in the 3D view.');
+      if (Guide.motion?.layoutUnavailable.length) text('p', `The ${Guide.motion.layoutUnavailable.join(' and ')} repositioning cannot be animated for this layout. The view shows the final placement.`, 'note');
       rows.push(['Punch', b.punch.name], ['Punch stack', st.ev.stack ? shortStack(st.ev.stack) : 'No stack fits'],
         ['Die', st.ev.die.name], ['Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : 'No stack fits']);
       if (b.punch.throat) rows.push(['Relief faces', b.punch.reliefBack ? 'Back gauge' : 'Operator (front)']);
@@ -1346,6 +1373,12 @@ function selectTab(n) {
   if (n === 'Drawing') drawingTab.show();
 }
 $('bGuide').onclick = openGuidedPage;
+$('toolLabels').onclick = () => {
+  toolLabelsVisible = !toolLabelsVisible;
+  $('toolLabels').setAttribute('aria-pressed', String(toolLabelsVisible));
+  scene.traverse(object => { if (object.userData.toolLabel) object.visible = toolLabelsVisible; });
+  S.dirty = true;
+};
 $('bGuideExit').onclick = closeGuidedPage;
 $('guideStepSel').onchange = () => { Guide.index = +$('guideStepSel').value; showGuideStage(); };
 addEventListener('hashchange', syncGuidedPage);

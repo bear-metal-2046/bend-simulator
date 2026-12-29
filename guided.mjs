@@ -1,13 +1,23 @@
-const stackKey = stack => stack && [stack.parts, stack.split, stack.gap || 0];
+const stackParts = stack => stack ? (stack.split ? stack.split.flat() : stack.parts).slice().sort((a, b) => a - b) : null;
 export function guidedToolChanges(previous, current) {
   const punch = st => JSON.stringify([st.b.punch.id, !!st.b.punch.reliefBack,
-    stackKey(st.ev.stack), st.b.toolBlocks, st.b.toolOff || 0]);
-  const die = st => JSON.stringify([st.ev.die.id, stackKey(st.ev.dieStack || st.ev.stack),
-    st.b.dieBlocks || st.b.toolBlocks, st.b.dieBlocks ? 0 : st.b.toolOff || 0]);
+    stackParts(st.ev.stack)]);
+  const die = st => JSON.stringify([st.ev.die.id, stackParts(st.ev.dieStack || st.ev.stack)]);
   return {
-    punch: !previous || !!current.changePunch || punch(previous) !== punch(current),
-    die: !previous || !!current.changeDie || die(previous) !== die(current)
+    punch: !previous || punch(previous) !== punch(current),
+    die: !previous || die(previous) !== die(current)
   };
+}
+
+export function guidedToolLayoutChanges(previous, current) {
+  if (!previous) return { punch: false, die: false };
+  const blocks = st => st.b.toolBlocks?.length ? st.b.toolBlocks : [{ c: st.b.toolOff || 0, len: st.ev.stack?.length || 50 }];
+  const key = (st, die) => {
+    const stack = die ? st.ev.dieStack || st.ev.stack : st.ev.stack;
+    const layout = die && st.b.dieBlocks ? st.b.dieBlocks : blocks(st);
+    return JSON.stringify([layout.map(b => [Math.round(b.c * 100), Math.round(b.len * 100)]), stack?.parts, stack?.split, stack?.gap || 0]);
+  };
+  return { punch: key(previous, false) !== key(current, false), die: key(previous, true) !== key(current, true) };
 }
 
 export function guideEntryIndex(stages, bendIndex, previousStage) {
@@ -23,8 +33,9 @@ export function buildGuidedStages(steps) {
     const prev = steps[i - 1];
     const add = (kind, title) => stages.push({ i, kind, title });
     const changes = guidedToolChanges(prev, st);
-    if (st.toolChange || changes.punch || changes.die) {
-      add('tools', prev ? 'Change tooling or layout' : 'Review initial tooling');
+    const layout = guidedToolLayoutChanges(prev, st);
+    if (changes.punch || changes.die || layout.punch || layout.die) {
+      add('tools', !prev ? 'Review initial tooling' : changes.punch || changes.die ? 'Change tooling or layout' : 'Reposition tooling');
     }
     if (st.ev.handlesOff || (prev && prev.ev.handlesOff)) {
       add('handles', st.ev.handlesOff ? 'Review clamp clearance' : 'Restore clamp setup');

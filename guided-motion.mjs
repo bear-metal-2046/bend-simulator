@@ -64,6 +64,30 @@ export function moveToolExchange(outgoing, incoming, bases, exchange, travel, pr
   });
 }
 
+export function describeToolLayout(meshes) {
+  return meshes.map(mesh => {
+    mesh.geometry.computeBoundingBox();
+    return { type: mesh.geometry.type, width: mesh.geometry.boundingBox.max.x - mesh.geometry.boundingBox.min.x, x: mesh.position.x };
+  });
+}
+
+export function matchToolLayout(source, destination) {
+  const positions = new Map(), remaining = source.slice();
+  for (const mesh of destination) {
+    mesh.geometry.computeBoundingBox();
+    const width = mesh.geometry.boundingBox.max.x - mesh.geometry.boundingBox.min.x;
+    const index = remaining.findIndex(entry => entry.type === mesh.geometry.type && Math.abs(entry.width - width) < 0.01);
+    if (index < 0) return null;
+    positions.set(mesh, remaining.splice(index, 1)[0].x);
+  }
+  return remaining.length ? null : positions;
+}
+
+export function moveToolLayout(positions, bases, progress) {
+  const t = ease(progress);
+  positions.forEach((start, mesh) => { mesh.position.x = start + (bases.get(mesh).x - start) * t; });
+}
+
 export function interpolateGauge(from, to, progress) {
   const t = ease(progress);
   return {

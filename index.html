@@ -64,6 +64,18 @@ select.btn { padding-right: 6px; max-width: 100%; }
 .stage { min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--vp); }
 .vp { position: relative; min-height: 280px; }
 .vp canvas { display: block; width: 100%; height: 100%; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.tool-callouts { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.tool-callouts svg { position: absolute; width: 100%; height: 100%; overflow: hidden; }
+.tool-callouts line { stroke-linecap: round; }
+.tool-line-outline { stroke: #111; stroke-width: 4; }
+.tool-line { stroke: #ffcc00; stroke-width: 2; }
+.tool-callouts circle { fill: #ffcc00; stroke: #111; stroke-width: 1; }
+.tool-callout { position: absolute; width: min(150px, 42%); padding: 4px 6px; border: 1px solid #ffcc00; border-radius: 5px;
+  background: #111; color: #fff; font: 500 11px/1.2 var(--f-body); overflow-wrap: anywhere; }
+.tool-callout[hidden] { display: none; }
+.tool-callout b { display: block; color: #ffcc00; font: 700 11px/1.2 var(--f-display); letter-spacing: .06em; }
+.tool-callout span { display: block; }
 .hud { position: absolute; left: 10px; top: 10px; display: flex; flex-wrap: wrap; gap: 8px; max-width: calc(100% - 20px); }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
 .seg button { appearance: none; border: 0; background: transparent; padding: 6px 12px; cursor: pointer; font-weight: 500; }
@@ -322,9 +334,12 @@ html.guide-open, .guide-open body { overflow: hidden; }
   <div class="main" id="main">
     <section class="stage" id="stage" aria-label="3D view">
       <div class="vp" id="vp">
+        <div class="tool-callouts" id="toolCallouts" aria-hidden="true"></div>
         <div class="hud">
           <div class="seg" role="group" aria-label="Look"><button id="realBtn" aria-pressed="false" title="Metal finish, reflections and shadows (turn off on slow computers)">Realistic</button></div>
           <div class="seg" role="group" aria-label="A side"><button id="aFlip" aria-pressed="false" title="Swap which face of the part is the A side">Flip A side</button></div>
+          <button class="btn" id="toolLabels" aria-pressed="true">Tool names</button>
+          <span class="sr-only" id="toolNames" aria-live="polite"></span>
           <div class="legend" id="legend"></div>
           <div class="galert" id="gAlert" role="status" hidden></div>
           <div class="galert warn" id="sAlert" role="status" hidden></div>

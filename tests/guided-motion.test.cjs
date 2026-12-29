@@ -70,6 +70,24 @@ test('punch and die exchanges slide along the bed without moving forward', async
   }
 });
 
+test('unchanged tool segments slide between layouts without leaving the bed', async () => {
+  const { Mesh, BoxGeometry } = await import('../three.module.js');
+  const { describeToolLayout, matchToolLayout, moveToolLayout } = await import('../guided-motion.mjs');
+  const mesh = (width, x) => { const m = new Mesh(new BoxGeometry(width, 10, 10)); m.position.set(x, 7, 3); return m; };
+  const source = [mesh(20, -20), mesh(10, 10)];
+  const target = [mesh(10, 40), mesh(20, 70)];
+  const bases = new Map(target.map(m => [m, m.position.clone()]));
+  const layout = matchToolLayout(describeToolLayout(source), target);
+  for (const [progress, x] of [[0, 10], [0.5, 25], [1, 40]]) {
+    moveToolLayout(layout, bases, progress);
+    near(target[0].position.x, x);
+    near(target[0].position.y, 7);
+    near(target[0].position.z, 3);
+  }
+  near(target[1].position.x, 70);
+  assert.equal(matchToolLayout(describeToolLayout(source), [mesh(30, 0)]), null);
+});
+
 test('gauge X/R and lateral finger positions interpolate to the configured endpoints', async () => {
   const { interpolateGauge } = await import('../guided-motion.mjs');
   const from = { y: 80, z: 2, foot: 0, height: 0, fingers: [-30, 30] };

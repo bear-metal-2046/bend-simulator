@@ -27,10 +27,9 @@ test('guide separates clamp transitions, flips and rotations before settings and
   assert.ok(stages.some(s => s.i === 0 && s.kind === 'handles'));
 });
 
-test('tool changes include stacks, relief orientation, die and layout, not only planner flags', async () => {
+test('tool changes include stacks, relief orientation, die and layout', async () => {
   const { buildGuidedStages } = await import('../guided.mjs');
   for (const mutate of [
-    s => { s.toolChange = true; },
     s => { s.b.punch.id = 'other'; },
     s => { s.b.punch.reliefBack = true; },
     s => { s.ev.die.id = 'other'; },
@@ -43,6 +42,7 @@ test('tool changes include stacks, relief orientation, die and layout, not only 
     const stages = buildGuidedStages([step(), next]);
     assert.equal(stages.find(s => s.i === 1).kind, 'tools');
   }
+  assert.equal(buildGuidedStages([step(), step({ toolChange: true })]).find(s => s.i === 1).kind, 'settings');
 });
 
 test('guide restores clamp setup after the final bend when needed', async () => {
@@ -59,6 +59,37 @@ test('tool changes distinguish punch-only and die-only exchanges', async () => {
   assert.deepEqual(guidedToolChanges(step(), punch), { punch: true, die: false });
   const die = step(); die.ev.die.id = 'other';
   assert.deepEqual(guidedToolChanges(step(), die), { punch: false, die: true });
+});
+
+test('explicit and implicit die stacks with different positions do not cause a die exchange', async () => {
+  const { buildGuidedStages, guidedToolChanges, guidedToolLayoutChanges } = await import('../guided.mjs');
+  const first = step(), next = step();
+  first.ev.stack = { parts: [2, 1], length: 76.2 };
+  first.ev.dieStack = { parts: [8], length: 203.2 };
+  first.b.dieBlocks = [{ c: 0, len: 203.2 }];
+  next.ev.stack = { parts: [8], length: 203.2 };
+  next.b.toolBlocks = [{ c: 14.878, len: 203.2 }];
+  next.b.toolOff = 14.878;
+  next.changePunch = true;
+  next.changeDie = false;
+  assert.deepEqual(guidedToolChanges(first, next), { punch: true, die: false });
+  assert.equal(guidedToolLayoutChanges(first, next).die, true);
+  assert.equal(buildGuidedStages([first, next]).find(s => s.i === 1).title, 'Change tooling or layout');
+  next.ev.dieStack = { parts: [4, 4], length: 203.2 };
+  assert.deepEqual(guidedToolChanges(first, next), { punch: true, die: true });
+});
+
+test('rearranging the same segments creates a layout stage, not an exchange', async () => {
+  const { buildGuidedStages, guidedToolChanges, guidedToolLayoutChanges } = await import('../guided.mjs');
+  const first = step(), next = step();
+  first.ev.stack = { parts: [2, 1], length: 76.2 };
+  next.ev.stack = { parts: [1, 2], length: 76.2, gap: 0.1 };
+  next.b.toolOff = 20;
+  assert.deepEqual(guidedToolChanges(first, next), { punch: false, die: false });
+  assert.deepEqual(guidedToolLayoutChanges(first, next), { punch: true, die: true });
+  assert.equal(buildGuidedStages([first, next]).find(s => s.i === 1).title, 'Reposition tooling');
+  next.ev.stack = { parts: [2, 1], split: [[2], [1]], length: 76.2 };
+  assert.deepEqual(guidedToolChanges(first, next), { punch: false, die: false });
 });
 
 test('guide entry resumes a substep on the selected bend or starts a newly selected bend', async () => {
