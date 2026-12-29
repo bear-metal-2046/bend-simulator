@@ -52,3 +52,15 @@ test('guide restores clamp setup after the final bend when needed', async () => 
     'bend', 'restore', 'complete'
   ]);
 });
+
+test('guide entry resumes a substep on the selected bend or starts a newly selected bend', async () => {
+  const { buildGuidedStages, guideEntryIndex } = await import('../guided.mjs');
+  const stages = buildGuidedStages([step(), step()]);
+  const saved = stages.find(stage => stage.i === 0 && stage.kind === 'position');
+  assert.equal(stages[guideEntryIndex(stages, 0, saved)], saved);
+  assert.equal(stages[guideEntryIndex(stages, 1, saved)].kind, 'settings');
+  assert.equal(stages[guideEntryIndex(stages, 1, saved)].i, 1);
+  assert.equal(guideEntryIndex(stages, 0, { i: 0, kind: 'removed' }), 0);
+  assert.equal(guideEntryIndex(stages, 1, null), stages.findIndex(stage => stage.i === 1));
+  assert.equal(guideEntryIndex([], 0, saved), 0);
+});

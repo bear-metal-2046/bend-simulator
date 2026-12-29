@@ -242,15 +242,41 @@ td:first-child, th:first-child { padding-left: 0; }
 .top > .btn, .top > select.btn { flex: none; white-space: nowrap; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
 .guide-toggle { margin-left: auto; align-self: center; margin-right: 8px; }
-.guide[hidden], .guided #paneSteps { display: none; }
+.app[hidden], .guide-page[hidden] { display: none; }
+html.guide-open, .guide-open body { overflow: hidden; }
+.guide-page { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 12px; background: var(--bg);
+  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
+.guide-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; }
+.guide-header .btn { min-height: 44px; }
+.guide-heading { flex: 1; min-width: 0; }
+.guide-heading h1 { margin: 0; font: 600 22px/1.2 var(--f-display); }
+.guide-heading p { margin: 2px 0 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guide-jump { display: grid; gap: 2px; min-width: 0; max-width: 100%; font-size: 12px; color: var(--muted); }
+.guide-jump select { width: 320px; max-width: 100%; min-width: 0; min-height: 44px; font-size: 16px; }
+.guide-body { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(320px, .9fr); gap: 12px; min-height: 0; }
+.guide-stage { display: grid; min-width: 0; min-height: 0; }
+.guide-stage .stage { height: 100%; min-height: 0; margin: 0; }
+.guide-stage .vp { min-height: 0; }
+.guide-stage #bPrev, .guide-stage #bNext, .guide-stage #barLab, .guide-stage #bInfo,
+.guide-stage .readout, .guide-stage .legend, .guide-stage .hud .seg { display: none; }
+.guide-stage .bar { flex-wrap: nowrap; }
+.guide { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-width: 0; min-height: 0; overflow: hidden;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.guide-content { min-height: 0; overflow: auto; padding: 16px; }
 .guide h2 { margin: 8px 0 12px; font: 600 26px/1.15 var(--f-display); }
 .guide progress { width: 100%; accent-color: var(--accent); }
 .guide .kv { grid-template-columns: minmax(100px, .7fr) minmax(0, 1fr); margin-bottom: 16px; }
 .guide .kv dd { font-size: 14px; }
-.guide-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 10px; }
+.guide-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
 .guide-actions .btn { flex: 1 1 auto; min-height: 44px; }
 .guide .chips { margin-bottom: 12px; }
 .guide .chip { border-radius: 6px; }
+@media (max-width: 900px) {
+  .guide-page { gap: 8px; }
+  .guide-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(140px, 30dvh) minmax(0, 1fr); gap: 8px; }
+  .guide-stage .bar { padding: 4px 8px; }
+  .guide-content { padding: 12px; }
+}
 @media (max-width: 700px) {
   body { padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
   .top { gap: 8px; padding: 8px; }
@@ -270,10 +296,17 @@ td:first-child, th:first-child { padding-left: 0; }
   .hud { max-height: calc(100% - 75px); overflow: auto; }
   .readout { max-height: 64px; overflow: auto; }
   .kv { grid-template-columns: 90px minmax(0, 1fr); }
+  .guide-header { gap: 6px 10px; }
+  .guide-jump { flex: 1 1 100%; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+  .guide-jump select { width: 100%; }
+}
+@media (max-height: 500px) and (min-width: 480px) {
+  .guide-body { grid-template-columns: minmax(0, 1fr) minmax(280px, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .guide-jump { flex: 0 1 280px; }
 }
 </style>
 
-<div class="app">
+<div class="app" id="app">
   <header class="top">
     <div class="brandwrap">
       <div class="logo"><img src="logo.png" alt="Bear Metal 2046 bear head logo" width="56" height="60"></div>
@@ -286,8 +319,8 @@ td:first-child, th:first-child { padding-left: 0; }
     <select id="recentSel" class="btn" aria-label="Recent files" hidden><option value="">Recent files</option></select>
   </header>
 
-  <div class="main">
-    <section class="stage" aria-label="3D view">
+  <div class="main" id="main">
+    <section class="stage" id="stage" aria-label="3D view">
       <div class="vp" id="vp">
         <div class="hud">
           <div class="seg" role="group" aria-label="Look"><button id="realBtn" aria-pressed="false" title="Metal finish, reflections and shadows (turn off on slow computers)">Realistic</button></div>
@@ -322,15 +355,31 @@ td:first-child, th:first-child { padding-left: 0; }
         <button class="tab" role="tab" id="tabSteps" aria-selected="true">Steps</button>
         <button class="tab" role="tab" id="tabDrawing" aria-selected="false">Drawing</button>
         <button class="tab" role="tab" id="tabSetup" aria-selected="false">Setup</button>
-        <button class="btn guide-toggle" id="bGuide" aria-pressed="false" aria-controls="guide" disabled>Guided mode</button>
+        <button class="btn guide-toggle" id="bGuide" aria-pressed="false" aria-controls="guidePage" disabled>Guided mode</button>
       </div>
-      <section class="pane guide" id="guide" aria-label="Guided bend walkthrough" hidden></section>
       <div class="pane" id="paneSteps" role="tabpanel"></div>
       <div class="pane" id="paneDrawing" role="tabpanel" hidden></div>
       <div class="pane" id="paneSetup" role="tabpanel" hidden></div>
     </aside>
   </div>
 </div>
+
+<main class="guide-page" id="guidePage" aria-label="Guided bend walkthrough" hidden>
+  <header class="guide-header">
+    <button class="btn" id="bGuideExit">Back to plan</button>
+    <div class="guide-heading">
+      <h1>Guided bends</h1>
+      <p id="guideFile"></p>
+    </div>
+    <label class="guide-jump">Jump to step
+      <select class="btn" id="guideStepSel"></select>
+    </label>
+  </header>
+  <div class="guide-body">
+    <div class="guide-stage" id="guideStage"></div>
+    <section class="guide" id="guide" aria-label="Current guided step"></section>
+  </div>
+</main>
 
 <script src="engine.js"></script>
 <script src="drawing.js"></script>

@@ -5,6 +5,13 @@ const toolingKey = st => JSON.stringify([
   st.ev.die.id, st.b.toolBlocks, st.b.dieBlocks, st.b.toolOff || 0
 ]);
 
+export function guideEntryIndex(stages, bendIndex, previousStage) {
+  const resume = previousStage ? stages.findIndex(stage =>
+    stage.i === bendIndex && stage.kind === previousStage.kind && previousStage.i === bendIndex) : -1;
+  if (resume >= 0) return resume;
+  return Math.max(0, stages.findIndex(stage => stage.i === bendIndex));
+}
+
 export function buildGuidedStages(steps) {
   const stages = [];
   steps.forEach((st, i) => {
