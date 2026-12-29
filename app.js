@@ -7,6 +7,7 @@ import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
 import { renderInventory, applyLibrary } from './inventory.js';
+import { buildGuidedStages } from './guided.mjs';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -43,6 +44,7 @@ function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S
 
 let drawingTab = null;
 const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null, planWorker: null, planResolve: null, planRequest: 0, planProgress: 0 };
+const Guide = { enabled: false, stages: [], index: 0 };
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -177,6 +179,7 @@ const Recent = (() => {
   };
 })();
 function setStatus(t) {
+  $('bGuide').disabled = true;
   $('loading').hidden = false;
   $('loadingText').textContent = t;
   $('planProgress').hidden = true;
@@ -205,6 +208,8 @@ function setPlanProgress(fraction, details) {
   $('planProgressText').textContent = `Approx. ${value}% of this search${pass} \u00b7 ${label}${count}`;
 }
 function showError(msg) {
+  setGuided(false);
+  $('bGuide').disabled = true;
   $('loading').hidden = true;
   $('paneSteps').innerHTML = `<p class="note bad">${msg}</p><p class="hint">Use a STEP file of the folded part as a solid body (AP203/AP214/AP242). Flat patterns and surface models will not work.</p>`;
   selectTab('Steps');
@@ -399,6 +404,10 @@ async function recomputeImpl(fresh) {
   edgeDists();
   if (fresh) { S.tt = 0; setHead(0); S.stepIdx = 0; S.playing = false; setupDisplay(); }
   S.stepIdx = clamp(S.stepIdx, 0, S.steps.length - 1);
+  Guide.stages = buildGuidedStages(S.steps);
+  Guide.index = Math.max(0, Guide.stages.findIndex(stage => stage.i === S.stepIdx));
+  $('bGuide').disabled = !S.steps.length;
+  if (Guide.enabled) { S.playing = false; setHead(0); }
   renderSteps(); renderSetup(); applyAll(); updateBar();
   if (drawingTab) drawingTab.invalidate();
   $('loading').hidden = true;
@@ -912,6 +921,125 @@ function renderSteps() {
     b.addEventListener('click', go); b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   if ($('ordReset')) $('ordReset').onclick = () => { writeOrder(S.orderSrc === 'proven' ? { n: S.steps.length, off: true } : null); toolsKey = ''; recompute(false); };
   markSteps();
+  renderGuide();
+}
+/* ---------------- guided walkthrough ---------------- */
+function setGuided(enabled) {
+  Guide.enabled = enabled;
+  document.querySelector('.side').classList.toggle('guided', enabled);
+  $('bGuide').setAttribute('aria-pressed', String(enabled));
+  $('bGuide').textContent = enabled ? 'Exit guided mode' : 'Guided mode';
+  $('guide').hidden = !enabled;
+  if (!enabled) return;
+  S.unfold = false;
+  Guide.stages = buildGuidedStages(S.steps);
+  Guide.index = Math.max(0, Guide.stages.findIndex(stage => stage.i === S.stepIdx));
+  renderSteps();
+  setView('brake', true);
+  selectTab('Steps');
+  showGuideStage();
+}
+function showGuideStage() {
+  const stage = Guide.stages[Guide.index];
+  if (!stage) return;
+  selectStep(stage.i);
+  if (stage.kind === 'restore' || stage.kind === 'complete') { setHead(1); applyAll(); updateBar(); }
+  renderGuide();
+  $('guideTitle').focus();
+}
+function guideBy(delta) {
+  const next = $('guideNext');
+  if (delta > 0 && next && next.disabled) return;
+  Guide.index = clamp(Guide.index + delta, 0, Guide.stages.length - 1);
+  showGuideStage();
+}
+function renderGuide() {
+  if (!Guide.enabled || !Guide.stages.length) return;
+  const stage = Guide.stages[Guide.index], st = S.steps[stage.i], b = st.b;
+  const el = $('guide'), xr = gaugeXR(st), mv = gaugeMove(st);
+  el.replaceChildren();
+  const text = (tag, value, cls) => {
+    const node = document.createElement(tag); node.textContent = value;
+    if (cls) node.className = cls;
+    el.append(node); return node;
+  };
+  text('p', `Bend ${stage.i + 1} of ${S.steps.length} / Bend line ${st.gid + 1} / Step ${Guide.index + 1} of ${Guide.stages.length}`, 'hint');
+  const progress = document.createElement('progress');
+  progress.max = Guide.stages.length; progress.value = Guide.index + 1;
+  progress.setAttribute('aria-label', 'Walkthrough progress'); el.append(progress);
+  const title = text('h2', stage.title); title.id = 'guideTitle'; title.tabIndex = -1;
+  text('p', 'Simulation only. This walkthrough does not control the brake or verify a physical setup. Follow shop procedures and review all warnings.', 'hint');
+  const rows = [];
+  switch (stage.kind) {
+    case 'tools':
+      text('p', stage.i ? 'Compare this setup with the previous bend. Update the tools, stacks and layout where they differ.' : 'Review the starting tools and their layout in the 3D view.');
+      rows.push(['Punch', b.punch.name], ['Punch stack', st.ev.stack ? shortStack(st.ev.stack) : 'No stack fits'],
+        ['Die', st.ev.die.name], ['Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : 'No stack fits']);
+      if (b.punch.throat) rows.push(['Relief faces', b.punch.reliefBack ? 'Back gauge' : 'Operator (front)']);
+      rows.push(['Layout', b.split ? `${b.toolBlocks.length} separate blocks; see the 3D view for spacing.` : `Tool offset: ${inch(b.toolOff || 0)}; see the 3D view.`]);
+      break;
+    case 'handles':
+      text('p', st.ev.handlesOff ? 'The plan requires a different clamp setup for clearance. Review the clamp warning below and the shop-approved procedure before proceeding.' : 'The previous bend required clamp handles off. Restore the normal approved clamp setup before continuing.');
+      break;
+    case 'restore':
+      text('p', 'The last bend required clamp handles off. After removing the part, restore the normal approved clamp setup following shop procedures.');
+      break;
+    case 'flip':
+      text('p', 'Flip the part over relative to the previous bend. Match the highlighted bend line and the A-side colors in the 3D view.');
+      break;
+    case 'rotate':
+      text('p', 'Rotate the part to align the next highlighted bend line with the tooling. Match the orientation in the 3D view.');
+      break;
+    case 'position':
+      text('p', `Align bend line ${st.gid + 1} with the tooling and check the sheet edge against the indicated gauge fingers.`);
+      if (b.shift) rows.push(['Position', `Slide toward the ${b.shift} end of the tooling as shown.`]);
+      if (b.fingersMoved) rows.push(['Fingers', 'Off center; match the positions in the 3D view.']);
+      if (b.fingersLevel) rows.push(['Contact', 'Both fingers on the wide straight edge, not the projecting tab.']);
+      rows.push(['Gauge edge', b.fingerPos === 'toe' ? 'G54 - lower edge' : 'G55 - upper edge']);
+      break;
+    case 'settings':
+      text('p', 'Review the settings for this bend, including any changes from the previous bend. Values are estimates, not a machine program.');
+      rows.push(['Bend angle', `${mang(st.angle).toFixed(0)} degrees`], ['Gauge X', inch(xr.x)], ['Gauge R', inch(xr.r)],
+        ['Gauge edge', b.fingerPos === 'toe' ? 'G54 - lower edge' : 'G55 - upper edge'],
+        ['Gauge retract', mv.d > 0 ? `${mv.d.toFixed(2)}" at ${mv.v} in/min, ${moveBefore(st) ? 'before the stroke' : 'during the bend'}` : 'None']);
+      break;
+    case 'bend':
+      text('p', 'Preview the simulated stroke and inspect clearance. Continue manually to the next setup; playback never marks a physical bend as completed.');
+      break;
+    case 'complete':
+      text('p', 'You have reviewed every bend in this plan. No physical operations have been verified.');
+      break;
+  }
+  const dl = document.createElement('dl'); dl.className = 'kv';
+  rows.forEach(([label, value]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = label; dd.textContent = value; dl.append(dt, dd);
+  });
+  el.append(dl);
+  // Use the editable card's warnings, including gauge overrides.
+  const card = $('paneSteps').querySelector(`.step[data-i="${st.i}"]`);
+  const warnings = card.querySelector('.chips');
+  const blocked = !st.ev.ok || !!card.querySelector('.chip.bad');
+  if (!S.plan.feasible) text('p', 'This plan contains blocked bends. Review the full plan before using any settings.', 'note bad');
+  if (warnings) el.append(warnings.cloneNode(true));
+  if (blocked) text('p', 'This bend is blocked. Correct the tooling or settings in the full plan before continuing past its preview.', 'note bad');
+  const actions = document.createElement('div'); actions.className = 'guide-actions'; el.append(actions);
+  const button = (label, action, primary = false) => {
+    const node = document.createElement('button'); node.className = 'btn' + (primary ? ' primary' : '');
+    node.textContent = label; node.onclick = action; actions.append(node); return node;
+  };
+  button('Back', () => guideBy(-1)).disabled = Guide.index === 0;
+  if (stage.kind === 'bend') button('Play / replay preview', () => $('bPlay').click());
+  if (stage.kind === 'complete') button('Restart walkthrough', () => { Guide.index = 0; showGuideStage(); }, true);
+  else {
+    const lastBend = stage.kind === 'bend' && stage.i === S.steps.length - 1;
+    const next = button(lastBend ? 'Finish bend review' : stage.kind === 'bend' ? 'Continue to next setup' : 'Next', () => guideBy(1), true);
+    next.id = 'guideNext'; next.disabled = stage.kind === 'bend' && blocked;
+  }
+  button('Edit / full plan', () => {
+    setGuided(false); selectTab('Steps');
+    $('paneSteps').querySelector('.step[aria-current="true"]').focus();
+  });
 }
 /* Plain-language summary for bends that no order, flip, tool layout or punch can clear: this part needs a design change */
 // everything the part runs into over the stroke, for a bend with no clean setup
@@ -940,6 +1068,9 @@ function blockedNote() {
 }
 function markSteps() { document.querySelectorAll('.step').forEach(b => b.setAttribute('aria-current', +b.dataset.i === S.stepIdx ? 'true' : 'false')); }
 function selectStep(i) {
+  if (Guide.enabled && Guide.stages[Guide.index]?.i !== i) {
+    Guide.index = Math.max(0, Guide.stages.findIndex(stage => stage.i === i));
+  }
   S.stepIdx = i; S.playing = false;
   if (S.view === 'part') S.tt = i + 1; else { setHead(S.unfold ? 1 : 0); toolsKey = ''; fitBrake(S.cam); }
   applyAll(); updateBar();
@@ -1014,7 +1145,12 @@ const ptsText = p => SM.punchPoints(p).map(q => (q[0] / IN).toFixed(3) + ', ' + 
 /* ---------------- tabs & controls ---------------- */
 drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSides(); applyAll(); } } });
 $('aFlip').onclick = () => { if (drawingTab && S.model) drawingTab.toggleFlip(); };
-function selectTab(n) { for (const t of ['Steps', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); }
+function selectTab(n) {
+  for (const t of ['Steps', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; }
+  $('guide').hidden = !Guide.enabled || n !== 'Steps';
+  if (n === 'Drawing') drawingTab.show();
+}
+$('bGuide').onclick = () => { const enabled = !Guide.enabled; setGuided(enabled); if (!enabled) selectTab('Steps'); };
 ['Steps', 'Drawing', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
 function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { renderSteps(); if (S.view === 'brake') setHead(u ? 1 : 0); applyAll(); updateBar(); } }
 $('bPlay').onclick = () => {
@@ -1025,6 +1161,7 @@ $('bPlay').onclick = () => {
   S.playing = true; updateBar();
 };
 function stepBy(d) {
+  if (Guide.enabled) { guideBy(d); return; }
   if (!S.model) return; const N = S.steps.length;
   const i = S.view === 'part' ? clamp(Math.round(S.tt) + (S.unfold ? -d : d), 0, N) : null;
   if (S.view === 'part') { S.tt = i; S.stepIdx = clamp(i - 1, 0, N - 1); S.playing = false; applyAll(); updateBar(); }
@@ -1036,7 +1173,7 @@ $('slider').addEventListener('input', e => {
   if (S.view === 'part') { S.tt = S.unfold ? N - v : v; S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1); } else { setHead(S.unfold ? 1 - v : v); }
   applyAll(); updateBar();
 });
-addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
+addEventListener('keydown', e => { if (e.target.closest('button, input, select, textarea, [role="button"]')) return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
 
 /* file input, default part, drag and drop */
 // sample parts in samples/ for anyone without their own STEP files; the first one opens when the simulator starts

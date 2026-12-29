@@ -1,0 +1,54 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const step = (overrides = {}) => ({
+  b: { punch: { id: 'punch' }, toolOff: 0 },
+  ev: { die: { id: 'die' }, stack: { parts: [2], length: 50.8 } },
+  ...overrides
+});
+
+test('guide reviews initial tools, then retains unchanged tools across bends', async () => {
+  const { buildGuidedStages } = await import('../guided.mjs');
+  const stages = buildGuidedStages([step(), step()]);
+  assert.deepEqual(stages.map(s => [s.i, s.kind]), [
+    [0, 'tools'], [0, 'settings'], [0, 'position'], [0, 'bend'],
+    [1, 'settings'], [1, 'position'], [1, 'bend'], [1, 'complete']
+  ]);
+  assert.deepEqual(buildGuidedStages([]), []);
+});
+
+test('guide separates clamp transitions, flips and rotations before settings and previews', async () => {
+  const { buildGuidedStages } = await import('../guided.mjs');
+  const first = step(); first.ev.handlesOff = true;
+  const stages = buildGuidedStages([first, step({ flipPart: true, rotate: true })]);
+  assert.deepEqual(stages.filter(s => s.i === 1).map(s => s.kind), [
+    'handles', 'flip', 'rotate', 'settings', 'position', 'bend', 'complete'
+  ]);
+  assert.ok(stages.some(s => s.i === 0 && s.kind === 'handles'));
+});
+
+test('tool changes include stacks, relief orientation, die and layout, not only planner flags', async () => {
+  const { buildGuidedStages } = await import('../guided.mjs');
+  for (const mutate of [
+    s => { s.toolChange = true; },
+    s => { s.b.punch.id = 'other'; },
+    s => { s.b.punch.reliefBack = true; },
+    s => { s.ev.die.id = 'other'; },
+    s => { s.ev.stack.parts = [1, 1]; },
+    s => { s.ev.dieStack = { parts: [3] }; },
+    s => { s.b.toolOff = 20; },
+    s => { s.b.toolBlocks = [{ c: 10, len: 20 }]; }
+  ]) {
+    const next = step(); mutate(next);
+    const stages = buildGuidedStages([step(), next]);
+    assert.equal(stages.find(s => s.i === 1).kind, 'tools');
+  }
+});
+
+test('guide restores clamp setup after the final bend when needed', async () => {
+  const { buildGuidedStages } = await import('../guided.mjs');
+  const last = step(); last.ev.handlesOff = true;
+  assert.deepEqual(buildGuidedStages([last]).slice(-3).map(s => s.kind), [
+    'bend', 'restore', 'complete'
+  ]);
+});

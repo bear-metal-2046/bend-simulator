@@ -1,4 +1,5 @@
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>FRC 2046 Bend Simulator</title>
 <meta name="claude:search" content="A black-and-yellow Bear Metal 2046 (FIRST Robotics) browser tool for learning press-brake bend order. Drop in a folded sheet-metal STEP file and watch it unfold flat, then step through each bend in a 3D brake view showing punch, die, back gauge fingers and part orientation. Preconfigured for a Langmuir Titan 25T with 5052 aluminum. Like a bend sequence simulator or sheet metal unfolder.">
 <meta name="claude:viewport-fit-sides" content="cover">
@@ -239,6 +240,37 @@ td:first-child, th:first-child { padding-left: 0; }
 .brand .ver { font: 600 9.5px/1 var(--f-body); letter-spacing: .03em; color: #c9c9bf; margin-left: 5px; vertical-align: super; text-transform: none; }
 .top { min-width: 0; }
 .top > .btn, .top > select.btn { flex: none; white-space: nowrap; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.guide-toggle { margin-left: auto; align-self: center; margin-right: 8px; }
+.guide[hidden], .guided #paneSteps { display: none; }
+.guide h2 { margin: 8px 0 12px; font: 600 26px/1.15 var(--f-display); }
+.guide progress { width: 100%; accent-color: var(--accent); }
+.guide .kv { grid-template-columns: minmax(100px, .7fr) minmax(0, 1fr); margin-bottom: 16px; }
+.guide .kv dd { font-size: 14px; }
+.guide-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 10px; }
+.guide-actions .btn { flex: 1 1 auto; min-height: 44px; }
+.guide .chips { margin-bottom: 12px; }
+.guide .chip { border-radius: 6px; }
+@media (max-width: 700px) {
+  body { padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
+  .top { gap: 8px; padding: 8px; }
+  .brandwrap { flex-basis: 100%; overflow: hidden; }
+  .brand { font-size: clamp(12px, 3.8vw, 16px); }
+  .top > .btn, .top > select.btn { flex: 1 1 120px; max-width: 100%; min-width: 0; min-height: 44px; }
+  .stage { height: 48svh; min-height: 340px; }
+  .vp { min-height: 220px; }
+  .btn, .seg button, .tab, .bsel, .gmv input { min-height: 44px; }
+  input, select, .row input, .row select, .bsel, .gmv input { font-size: 16px; }
+  .tabs { flex-wrap: wrap; }
+  .tab { flex: 1; padding-inline: 8px; }
+  .guide-toggle { flex: 1 1 100%; margin: 6px 8px; }
+  .bar .btn { min-width: 44px; min-height: 44px; }
+  .bar .lab { flex-basis: 100%; }
+  .bar input[type=range] { min-width: 60px; }
+  .hud { max-height: calc(100% - 75px); overflow: auto; }
+  .readout { max-height: 64px; overflow: auto; }
+  .kv { grid-template-columns: 90px minmax(0, 1fr); }
+}
 </style>
 
 <div class="app">
@@ -290,7 +322,9 @@ td:first-child, th:first-child { padding-left: 0; }
         <button class="tab" role="tab" id="tabSteps" aria-selected="true">Steps</button>
         <button class="tab" role="tab" id="tabDrawing" aria-selected="false">Drawing</button>
         <button class="tab" role="tab" id="tabSetup" aria-selected="false">Setup</button>
+        <button class="btn guide-toggle" id="bGuide" aria-pressed="false" aria-controls="guide" disabled>Guided mode</button>
       </div>
+      <section class="pane guide" id="guide" aria-label="Guided bend walkthrough" hidden></section>
       <div class="pane" id="paneSteps" role="tabpanel"></div>
       <div class="pane" id="paneDrawing" role="tabpanel" hidden></div>
       <div class="pane" id="paneSetup" role="tabpanel" hidden></div>
