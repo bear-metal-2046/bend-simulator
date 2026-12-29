@@ -5,6 +5,10 @@ const ease = value => { const t = clamp(value); return t * t * (3 - 2 * t); };
 export const withdrawProgress = progress => ease((progress - 0.35) / 0.65);
 export const punchRetractProgress = progress => ease(progress / 0.35);
 
+export function stagingPosition(seated, radius) {
+  return new Vector3(seated.x, Math.min(-radius - 100, seated.y - 100), seated.z);
+}
+
 export function brakeFrame(pose, offset) {
   const direction = axis => new Vector3(...pose.toBrakeDir(axis));
   return new Matrix4().makeBasis(direction([1, 0, 0]), direction([0, 1, 0]), direction([0, 0, 1]))
@@ -50,6 +54,14 @@ export function makePartMotion(fromRotation, toRotation, staging, seated, operat
 
 export function toolExchange(progress) {
   return { outgoing: ease(progress / 0.45), incoming: ease((progress - 0.5) / 0.5) };
+}
+
+export function moveToolExchange(outgoing, incoming, bases, exchange, travel, progress) {
+  if (outgoing) outgoing.position.x = -travel * exchange.outgoing;
+  incoming.forEach(mesh => {
+    mesh.position.x = bases.get(mesh).x + travel * (1 - exchange.incoming);
+    mesh.visible = progress >= 0.5;
+  });
 }
 
 export function interpolateGauge(from, to, progress) {

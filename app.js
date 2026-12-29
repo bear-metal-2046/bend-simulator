@@ -8,7 +8,7 @@ import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
 import { renderInventory, applyLibrary } from './inventory.js';
 import { buildGuidedStages, guideEntryIndex, guidedToolChanges } from './guided.mjs';
-import { brakeFrame, makePartMotion, toolExchange, interpolateGauge, punchRetractProgress } from './guided-motion.mjs';
+import { brakeFrame, makePartMotion, stagingPosition, toolExchange, moveToolExchange, interpolateGauge, punchRetractProgress } from './guided-motion.mjs';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -982,7 +982,7 @@ function prepareGuideMotion(stage) {
   const frame = brakeFrame(bp, st.b.xc);
   const box = new THREE.Box3().setFromBufferAttribute(new THREE.BufferAttribute(bp.pose.pos, 3));
   const center = box.getCenter(new THREE.Vector3()), radius = Math.max(20, box.getSize(new THREE.Vector3()).length() / 2);
-  const seated = center.clone().applyMatrix4(frame), staging = new THREE.Vector3(0, -radius - 100, radius + 70);
+  const seated = center.clone().applyMatrix4(frame), staging = stagingPosition(seated, radius);
   const to = new THREE.Quaternion().setFromRotationMatrix(frame);
   let from = to.clone();
   if (previous && !after) {
@@ -1050,16 +1050,10 @@ function applyGuideMotion() {
   const exchange = toolExchange(progress), travel = Math.max(120, st.ev.stack?.length || 0);
   if (stage.kind === 'tools') {
     if (motion.ghost) {
-      motion.ghost.punch.position.x = -travel * exchange.outgoing;
-      motion.ghost.die.position.y = -travel * exchange.outgoing;
       motion.ghost.root.visible = progress < 0.5;
     }
-    if (motion.changes.punch) S.punchToolMeshes.forEach(mesh => {
-      mesh.position.x += travel * (1 - exchange.incoming); mesh.visible = progress >= 0.5;
-    });
-    if (motion.changes.die) S.dieMeshes.forEach(mesh => {
-      mesh.position.y -= travel * (1 - exchange.incoming); mesh.visible = progress >= 0.5;
-    });
+    if (motion.changes.punch) moveToolExchange(motion.ghost?.punch, S.punchToolMeshes, motion.bases, exchange, travel, progress);
+    if (motion.changes.die) moveToolExchange(motion.ghost?.die, S.dieMeshes, motion.bases, exchange, travel, progress);
   } else if (motion.clamps) {
     if (motion.ghost) {
       motion.ghost.clamps.position.y = -80 * exchange.outgoing;

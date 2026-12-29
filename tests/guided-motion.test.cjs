@@ -23,13 +23,21 @@ test('flips and rotations are separate rigid motions with exact seated endpoints
 
 test('part withdrawal waits for punch retraction without undoing the bend', async () => {
   const { Quaternion, Vector3 } = await import('../three.module.js');
-  const { makePartMotion, punchRetractProgress } = await import('../guided-motion.mjs');
-  const q = new Quaternion(), seated = new Vector3(0, 20, 0), staging = new Vector3(0, -200, 150);
+  const { makePartMotion, punchRetractProgress, stagingPosition } = await import('../guided-motion.mjs');
+  const q = new Quaternion(), seated = new Vector3(30, 20, -40), staging = stagingPosition(seated, 100);
   const sample = makePartMotion(q, q, staging, seated, {});
   near(sample('withdraw', 0.3).center.distanceTo(seated), 0);
   near(punchRetractProgress(0.35), 1);
   near(sample('withdraw', 1).center.distanceTo(staging), 0);
   near(sample('withdraw', 0.7).rotation.angleTo(q), 0);
+  for (const progress of [0.35, 0.5, 0.7, 1]) {
+    const center = sample('withdraw', progress).center;
+    near(center.x, seated.x);
+    near(center.z, seated.z);
+    assert.ok(center.y <= seated.y);
+  }
+  assert.ok(staging.y <= seated.y - 100);
+  assert.ok(stagingPosition(new Vector3(10, -400, 50), 100).y <= -500);
 });
 
 test('tool exchanges remove the old tool before bringing in the new one', async () => {
@@ -37,6 +45,29 @@ test('tool exchanges remove the old tool before bringing in the new one', async 
   assert.deepEqual(toolExchange(0), { outgoing: 0, incoming: 0 });
   assert.deepEqual(toolExchange(0.5), { outgoing: 1, incoming: 0 });
   assert.deepEqual(toolExchange(1), { outgoing: 1, incoming: 1 });
+});
+
+test('punch and die exchanges slide along the bed without moving forward', async () => {
+  const { Group, Object3D } = await import('../three.module.js');
+  const { toolExchange, moveToolExchange } = await import('../guided-motion.mjs');
+  for (const tool of ['punch', 'die']) {
+    const outgoing = new Group(), incoming = new Object3D();
+    incoming.position.set(20, 7, 3);
+    const bases = new Map([[incoming, incoming.position.clone()]]);
+    moveToolExchange(outgoing, [incoming], bases, toolExchange(0.25), 120, 0.25);
+    assert.ok(outgoing.position.x < 0, `${tool} moves left`);
+    near(outgoing.position.y, 0);
+    assert.equal(incoming.visible, false);
+    moveToolExchange(outgoing, [incoming], bases, toolExchange(0.75), 120, 0.75);
+    assert.ok(incoming.position.x > bases.get(incoming).x);
+    near(incoming.position.y, 7);
+    assert.equal(incoming.visible, true);
+    moveToolExchange(outgoing, [incoming], bases, toolExchange(1), 120, 1);
+    near(incoming.position.x, 20);
+    moveToolExchange(outgoing, [incoming], bases, toolExchange(0), 120, 0);
+    near(outgoing.position.x, 0);
+    near(incoming.position.y, 7);
+  }
 });
 
 test('gauge X/R and lateral finger positions interpolate to the configured endpoints', async () => {
