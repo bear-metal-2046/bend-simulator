@@ -11,8 +11,8 @@ test('guide reviews initial tools, then retains unchanged tools across bends', a
   const { buildGuidedStages } = await import('../guided.mjs');
   const stages = buildGuidedStages([step(), step()]);
   assert.deepEqual(stages.map(s => [s.i, s.kind]), [
-    [0, 'tools'], [0, 'settings'], [0, 'position'], [0, 'bend'],
-    [1, 'settings'], [1, 'position'], [1, 'bend'], [1, 'complete']
+    [0, 'tools'], [0, 'settings'], [0, 'position'], [0, 'bend'], [0, 'withdraw'],
+    [1, 'settings'], [1, 'position'], [1, 'bend'], [1, 'withdraw'], [1, 'complete']
   ]);
   assert.deepEqual(buildGuidedStages([]), []);
 });
@@ -22,7 +22,7 @@ test('guide separates clamp transitions, flips and rotations before settings and
   const first = step(); first.ev.handlesOff = true;
   const stages = buildGuidedStages([first, step({ flipPart: true, rotate: true })]);
   assert.deepEqual(stages.filter(s => s.i === 1).map(s => s.kind), [
-    'handles', 'flip', 'rotate', 'settings', 'position', 'bend', 'complete'
+    'handles', 'flip', 'rotate', 'settings', 'position', 'bend', 'withdraw', 'complete'
   ]);
   assert.ok(stages.some(s => s.i === 0 && s.kind === 'handles'));
 });
@@ -49,8 +49,16 @@ test('guide restores clamp setup after the final bend when needed', async () => 
   const { buildGuidedStages } = await import('../guided.mjs');
   const last = step(); last.ev.handlesOff = true;
   assert.deepEqual(buildGuidedStages([last]).slice(-3).map(s => s.kind), [
-    'bend', 'restore', 'complete'
+    'withdraw', 'restore', 'complete'
   ]);
+});
+
+test('tool changes distinguish punch-only and die-only exchanges', async () => {
+  const { guidedToolChanges } = await import('../guided.mjs');
+  const punch = step(); punch.b.punch.id = 'other';
+  assert.deepEqual(guidedToolChanges(step(), punch), { punch: true, die: false });
+  const die = step(); die.ev.die.id = 'other';
+  assert.deepEqual(guidedToolChanges(step(), die), { punch: false, die: true });
 });
 
 test('guide entry resumes a substep on the selected bend or starts a newly selected bend', async () => {

@@ -7,7 +7,8 @@ import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
 import { renderInventory, applyLibrary } from './inventory.js';
-import { buildGuidedStages, guideEntryIndex } from './guided.mjs';
+import { buildGuidedStages, guideEntryIndex, guidedToolChanges } from './guided.mjs';
+import { brakeFrame, makePartMotion, toolExchange, interpolateGauge, punchRetractProgress } from './guided-motion.mjs';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -44,7 +45,7 @@ function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S
 
 let drawingTab = null;
 const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null, planWorker: null, planResolve: null, planRequest: 0, planProgress: 0 };
-const Guide = { enabled: false, stages: [], index: 0 };
+const Guide = { enabled: false, stages: [], index: 0, progress: 0, started: 0, motion: null, cameraBend: null };
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -179,7 +180,13 @@ const Recent = (() => {
   };
 })();
 function setStatus(t) {
+  S.playing = false;
+  clearGuideMotion();
   $('bGuide').disabled = true;
+  if (Guide.enabled) {
+    $('bPlay').disabled = $('slider').disabled = $('guideStepSel').disabled = true;
+    $('guide').querySelectorAll('button').forEach(button => { button.disabled = true; });
+  }
   $('loading').hidden = false;
   $('loadingText').textContent = t;
   $('planProgress').hidden = true;
@@ -371,6 +378,9 @@ async function recompute(fresh) {
   catch (error) { setStatus('Could not plan bends: ' + (error.message || String(error))); return false; }
 }
 async function recomputeImpl(fresh) {
+  S.playing = false;
+  clearGuideMotion();
+  Guide.cameraBend = null;
   S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });   // goosenecks fixed one way round in Setup (auto: the planner picks per bend)
   const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
   SM.buildKinematics(m, mat.k);
@@ -411,7 +421,7 @@ async function recomputeImpl(fresh) {
   renderSteps(); renderSetup(); applyAll(); updateBar();
   if (drawingTab) drawingTab.invalidate();
   $('loading').hidden = true;
-  syncGuidedPage();
+  if (Guide.enabled) showGuideStage(); else syncGuidedPage();
   return true;
 }
 function buildGeometry() {
@@ -633,7 +643,8 @@ function updateShiftNote() {
 }
 function applyAll() {
   if (!S.model) return;
-  if (S.view === 'part') { S.hitV = null; applyPart(); $('gAlert').hidden = true; if ($('cAlert')) $('cAlert').hidden = true; } else { buildTools(); applyBrake(); }
+  if (Guide.enabled && Guide.motion) applyGuideMotion();
+  else if (S.view === 'part') { S.hitV = null; applyPart(); $('gAlert').hidden = true; if ($('cAlert')) $('cAlert').hidden = true; } else { buildTools(); applyBrake(); }
   updateShiftNote();
   const g = S.geo.attributes; g.position.needsUpdate = g.normal.needsUpdate = g.color.needsUpdate = true;
   placeSideTags(); updateReadout(); markSteps(); S.dirty = true;
@@ -647,15 +658,25 @@ function extrudeYZ(poly, L) {
 }
 const mkSteel = (hex, op) => { const m = new THREE.MeshStandardMaterial({ color: hex, metalness: 0.45, roughness: 0.4, transparent: op < 1, opacity: op }); m.userData.kind = 'steel'; return m; };
 let toolsKey = '', gaugeGroup = null;
-function buildTools() {
-  const st = S.steps[S.stepIdx], b = st.b, die = st.ev.die, L = st.ev.stack ? st.ev.stack.length : 50;
-  const key = [S.stepIdx, !!S.cfg.machine.handlesDown, !!st.ev.handlesOff, JSON.stringify([st.ev.stack, st.ev.dieStack]), b.fingerPos || 'low', (b.fingerZ || 0).toFixed(2), (b.toolOff || 0).toFixed(1), JSON.stringify(b.toolBlocks || ''), JSON.stringify(b.dieBlocks || ''), S.cfg.dies.map(d => d.width + ':' + d.height + ':' + d.v + ':' + d.angle).join(), b.punch.id + (b.punch.reliefBack ? '~back' : ''), b.R.toFixed(2), L.toFixed(1), JSON.stringify([S.cfg.machine.fingerWidth, S.cfg.machine.fingerHeight, S.cfg.machine.fingerBody, S.cfg.machine.fingerFoot, S.cfg.machine.fingerBelow, S.cfg.machine.slotW, S.cfg.machine.slotD]), S.cfg.punches.map(p => p.height + ':' + p.throat + ':' + p.tipRadius).join()].join('|');
+function disposeSceneObjects(root) {
+  const geometries = new Set(), materials = new Set();
+  root.traverse(object => {
+    if (object.geometry) geometries.add(object.geometry);
+    if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach(material => materials.add(material));
+  });
+  geometries.forEach(geometry => geometry.dispose());
+  materials.forEach(material => material.dispose());
+  root.clear();
+}
+function buildTools(st = S.steps[S.stepIdx]) {
+  const b = st.b, die = st.ev.die, L = st.ev.stack ? st.ev.stack.length : 50;
+  const key = [st.i, !!S.cfg.machine.handlesDown, !!st.ev.handlesOff, JSON.stringify([st.ev.stack, st.ev.dieStack]), b.fingerPos || 'low', (b.fingerZ || 0).toFixed(2), (b.toolOff || 0).toFixed(1), JSON.stringify(b.toolBlocks || ''), JSON.stringify(b.dieBlocks || ''), S.cfg.dies.map(d => d.width + ':' + d.height + ':' + d.v + ':' + d.angle).join(), b.punch.id + (b.punch.reliefBack ? '~back' : ''), b.R.toFixed(2), L.toFixed(1), JSON.stringify([S.cfg.machine.fingerWidth, S.cfg.machine.fingerHeight, S.cfg.machine.fingerBody, S.cfg.machine.fingerFoot, S.cfg.machine.fingerBelow, S.cfg.machine.slotW, S.cfg.machine.slotD]), S.cfg.punches.map(p => p.height + ':' + p.throat + ':' + p.tipRadius).join()].join('|');
   if (key === toolsKey && toolsGroup.children.length) return;
   toolsKey = key;
-  while (toolsGroup.children.length) { const o = toolsGroup.children.pop(); o.geometry && o.geometry.dispose(); }
+  disposeSceneObjects(toolsGroup);
   const addMesh = (geo, color, edge) => { const mm = new THREE.Mesh(geo, mkSteel(color, 1)); toolsGroup.add(mm); if (edge) { const ls = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x1b2227, transparent: true, opacity: 0.55 })); mm.add(ls); } return mm; };
   const blocks = b.toolBlocks && b.toolBlocks.length ? b.toolBlocks : [{ c: b.toolOff || 0, len: L }];
-  S.punchMeshes = []; S.frameMeshes = [];
+  S.punchMeshes = []; S.frameMeshes = []; S.punchToolMeshes = []; S.dieMeshes = []; S.clampMeshes = []; S.fingerGroups = [];
   // each block is drawn as the separate segments it is made of (e.g. a 2 in and a 1.5 in punch), with a thin seam between them
   const segsOf = (len, st) => {
     const groups = !st ? [] : st.split ? st.split : [st.parts];
@@ -665,11 +686,13 @@ function buildTools() {
   };
   const eachSeg = (c, len, st, fn) => { const r = segsOf(len, st); let x = c - len / 2; r.segs.forEach(l => { fn(x + l / 2, Math.max(1, l - 0.6)); x += l + r.gap; }); };
   const addDie = (c, len) => eachSeg(c, len, st.ev.dieStack || st.ev.stack, (cc, l) => {   // die body + its 0.5 x 0.5 in tang in the slot
-    addMesh(extrudeYZ(SM.dieProfile(die), l), 0x7d8a94, true).position.x = cc; addMesh(new THREE.BoxGeometry(l, 12.7, 12.7).translate(0, 0, -die.height - 6.35), 0x6f7c86, true).position.x = cc; });
+    const body = addMesh(extrudeYZ(SM.dieProfile(die), l), 0x7d8a94, true);
+    const tang = addMesh(new THREE.BoxGeometry(l, 12.7, 12.7).translate(0, 0, -die.height - 6.35), 0x6f7c86, true);
+    body.position.x = tang.position.x = cc; S.dieMeshes.push(body, tang); });
   (b.dieBlocks || []).forEach(dbk => addDie(dbk.c, dbk.len));
   blocks.forEach(bl => {   // the tooling may be slid along the bend line or split into separate blocks
     if (!b.dieBlocks) addDie(bl.c, bl.len);
-    eachSeg(bl.c, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); });
+    eachSeg(bl.c, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); S.punchToolMeshes.push(pm); });
   });
   // back gauge: bar + two flat-faced fingers, front faces at y = R
   
@@ -693,9 +716,9 @@ function buildTools() {
       inner.add(mk(PH.mount, 0x55606a, true)); PH.plates.forEach(p => inner.add(mk(p, 0x7a858f, true)));
       const down = !!S.cfg.machine.handlesDown, axisZ = 145.0;
       if (st.ev.handlesOff) PH.handleX.forEach(hx => {   // button head cap screws in place of the handles for this bend
-        const hd = new THREE.Mesh(new THREE.CylinderGeometry(5.55, 5.55, 3.4, 20), mkSteel(0x2a2e33, 1)); hd.position.set(hx, -14.6 - 1.7, axisZ); inner.add(hd); });
+        const hd = new THREE.Mesh(new THREE.CylinderGeometry(5.55, 5.55, 3.4, 20), mkSteel(0x2a2e33, 1)); hd.position.set(hx, -14.6 - 1.7, axisZ); inner.add(hd); S.clampMeshes.push(hd); });
       else PH.handleX.forEach(hx => { const piv = new THREE.Group(); piv.position.set(hx, 0, axisZ); if (down) piv.rotation.y = Math.PI;
-        PH.handle.forEach((p, k) => { const mm = mk(p, k === 1 ? 0x22272c : 0xa9b3bb, false); mm.position.set(0, 0, -axisZ); piv.add(mm); }); inner.add(piv); });
+        PH.handle.forEach((p, k) => { const mm = mk(p, k === 1 ? 0x22272c : 0xa9b3bb, false); mm.position.set(0, 0, -axisZ); piv.add(mm); }); inner.add(piv); S.clampMeshes.push(piv); });
       holder.position.x = tc; toolsGroup.add(holder); S.punchMeshes.push(holder);
     }
     // bed plate under the base and the two side frames behind the die (team's CAD, T-SlotBase.stp)
@@ -713,7 +736,7 @@ function buildTools() {
   const blockPoly = [[R - foot, -below], [R + body - sd, -below], [R + body - sd, fh], [R, fh], [R, 0], [R - foot, 0]];
   const tangPoly = [[R + body - sd, -below], [yc, -below]].concat(arc, [[yc, fh], [R + body - sd, fh]]);
   (b.fingers.length ? b.fingers : [0]).forEach(fx => {
-    const fg = new THREE.Group(); fg.position.x = fx; gaugeGroup.add(fg);
+    const fg = new THREE.Group(); fg.position.x = fx; gaugeGroup.add(fg); S.fingerGroups.push(fg);
     if (b.fingerPos === 'toe') { fg.position.y = foot; fg.position.z = gaugeHeight(b); }   // bottom position: the sheet touches the lower edge, the upper edge stands 1 in behind it
     const mk = (poly, w, x0) => { const mm = put(addMesh(extrudeYZ(poly, w).translate(x0, 0, 0), 0xc7ccd1, true), fg); S.fingerMats.push(mm.material); return mm; };
     mk(blockPoly, 2 * half, 0); const tw = half - sw; mk(tangPoly, tw, sw + tw / 2); mk(tangPoly, tw, -(sw + tw / 2));
@@ -767,6 +790,15 @@ function updateBar() {
   if (!S.model) return;
   const N = S.steps.length, lab = $('barLab'), sl = $('slider');
   $('bPlay').innerHTML = S.playing ? '&#10073;&#10073;' : '&#9654;';
+  const stage = Guide.enabled && Guide.motion?.stage;
+  $('bPlay').disabled = sl.disabled = !!stage && stage.kind === 'complete';
+  $('bPlay').setAttribute('aria-label', S.playing ? 'Pause' : stage && Guide.progress >= 1 ? 'Replay action' : 'Play');
+  sl.setAttribute('aria-label', stage ? stage.title + ' progress' : 'Progress');
+  if (stage) {
+    sl.max = 1000; sl.value = Math.round(Guide.progress * 1000);
+    lab.textContent = `${stage.title} \u00b7 ${Math.round(Guide.progress * 100)}%`;
+    return;
+  }
   if (S.view === 'part') {
     sl.max = N * 1000; sl.value = (S.unfold ? N - S.tt : S.tt) * 1000 / 1;
     sl.value = Math.round((S.unfold ? (N - S.tt) : S.tt) * 1000);
@@ -785,7 +817,10 @@ function tick(t) {
   const dt = Math.min(0.05, (t - lastT) / 1000 || 0); lastT = t;
   if (S.model && S.playing) {
     const N = S.steps.length;
-    if (S.view === 'part') {
+    if (Guide.enabled && Guide.motion) {
+      Guide.progress = clamp((t - Guide.started) / Guide.motion.duration, 0, 1);
+      if (Guide.progress >= 1) S.playing = false;
+    } else if (S.view === 'part') {
       const speed = 0.55, dir = S.unfold ? -1 : 1;
       S.tt = clamp(S.tt + dir * speed * dt, 0, N);
       S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1) || 0;
@@ -925,22 +960,140 @@ function renderSteps() {
   renderGuide();
 }
 /* ---------------- guided walkthrough ---------------- */
+function clearGuideMotion() {
+  if (!Guide.motion) return;
+  const ghost = Guide.motion.ghost;
+  if (ghost) { scene.remove(ghost.root); disposeSceneObjects(ghost.root); }
+  Guide.motion = null;
+  toolsKey = '';
+}
+function guideGaugeState(st, fraction) {
+  const xr = gaugeXR(st), toe = st.b.fingerPos === 'toe';
+  return {
+    y: st.b.R + gaugeDY(st, fraction), z: xr.dr,
+    foot: toe ? FOOT() : 0, height: toe ? gaugeHeight(st.b) : 0,
+    fingers: st.b.fingers.length ? st.b.fingers.slice() : [0]
+  };
+}
+function prepareGuideMotion(stage) {
+  const st = S.steps[stage.i], previous = S.steps[stage.i - 1];
+  const after = ['withdraw', 'restore', 'complete'].includes(stage.kind);
+  const bp = SM.brakePose(S.model, st.g, st.formedBefore, after ? 1 : 0, st.b.flip, st.ev.die, []);
+  const frame = brakeFrame(bp, st.b.xc);
+  const box = new THREE.Box3().setFromBufferAttribute(new THREE.BufferAttribute(bp.pose.pos, 3));
+  const center = box.getCenter(new THREE.Vector3()), radius = Math.max(20, box.getSize(new THREE.Vector3()).length() / 2);
+  const seated = center.clone().applyMatrix4(frame), staging = new THREE.Vector3(0, -radius - 100, radius + 70);
+  const to = new THREE.Quaternion().setFromRotationMatrix(frame);
+  let from = to.clone();
+  if (previous && !after) {
+    const old = SM.brakePose(S.model, previous.g, previous.formedBefore, 1, previous.b.flip, previous.ev.die, []);
+    from.setFromRotationMatrix(brakeFrame(old, previous.b.xc));
+  }
+  const raised = SM.brakePose(S.model, st.g, st.formedBefore, 0, st.b.flip, st.ev.die, []).innerApexZ + 26;
+  const withHandles = (step, off) => ({ ...step, ev: { ...step.ev, handlesOff: !!off } });
+  const changes = guidedToolChanges(previous, st);
+  const clamps = stage.kind === 'handles' || stage.kind === 'restore';
+  const source = stage.kind === 'tools' ? previous : clamps ? withHandles(st, stage.kind === 'restore' || previous?.ev.handlesOff) : null;
+  let ghost = null;
+  if (source && (clamps || (stage.kind === 'tools' && (changes.punch || changes.die)))) {
+    toolsKey = ''; buildTools(source);
+    S.punchMeshes.forEach(mesh => { mesh.position.z = raised; });
+    scene.updateMatrixWorld(true);
+    ghost = { root: new THREE.Group(), punch: new THREE.Group(), die: new THREE.Group(), clamps: new THREE.Group() };
+    ghost.root.add(ghost.punch, ghost.die, ghost.clamps); scene.add(ghost.root);
+    if (clamps) S.clampMeshes.forEach(mesh => ghost.clamps.attach(mesh));
+    else {
+      if (changes.punch) S.punchToolMeshes.forEach(mesh => ghost.punch.attach(mesh));
+      if (changes.die) S.dieMeshes.forEach(mesh => ghost.die.attach(mesh));
+    }
+  }
+  const handlesOff = stage.kind === 'tools' ? previous?.ev.handlesOff : ['restore', 'complete'].includes(stage.kind) ? false : st.ev.handlesOff;
+  toolsKey = ''; buildTools(withHandles(st, handlesOff));
+  S.punchMeshes.forEach(mesh => { mesh.position.z = raised; });
+  const bases = new Map([...S.punchToolMeshes, ...S.dieMeshes, ...S.clampMeshes].map(mesh => [mesh, mesh.position.clone()]));
+  const gaugeTo = guideGaugeState(st, after ? 1 : 0);
+  const gaugeFrom = after ? gaugeTo : previous ? guideGaugeState(previous, 1) : {
+    ...gaugeTo, y: gaugeTo.y + 100, z: gaugeTo.z + 40
+  };
+  const sg = new Array(S.model.groups.length).fill(0);
+  st.formedBefore.forEach(gid => { sg[gid] = 1; }); if (after) sg[st.gid] = 1;
+  Guide.motion = {
+    stage, pose: bp.pose, center, raised, tip: bp.innerApexZ,
+    sample: makePartMotion(from, to, staging, seated, {
+      flip: st.flipPart, rotate: st.rotate, normal: new THREE.Vector3(...S.model.panels[S.model.root].n).normalize()
+    }),
+    ghost, bases, changes, clamps, gaugeFrom, gaugeTo, sg,
+    duration: stage.kind === 'bend' ? 3000 : stage.kind === 'tools' || stage.kind === 'withdraw' ? 2200 : 1800
+  };
+  if (Guide.cameraBend !== stage.i) {
+    Guide.cameraBend = stage.i;
+    const target = seated.clone().add(staging).multiplyScalar(0.5), extent = radius + seated.distanceTo(staging) / 2 + 40;
+    camera.fov = 32; camera.updateProjectionMatrix();
+    const distance = extent / Math.sin(16 * Math.PI / 180) / Math.min(1, Math.max(0.2, vp.clientWidth / vp.clientHeight));
+    controls.target.copy(target); camera.position.copy(target).addScaledVector(new THREE.Vector3(1, -1.7, 1.1).normalize(), distance);
+    controls.update();
+  }
+}
+function applyGuideMotion() {
+  const motion = Guide.motion, stage = motion.stage, st = S.steps[stage.i], progress = Guide.progress;
+  if (stage.kind === 'bend') { setHead(progress); applyBrake(); return; }
+  S.pos.set(motion.pose.pos); S.nor.set(motion.pose.nor); S.hitV = null;
+  const { rotation, center } = motion.sample(stage.kind, progress);
+  S.mesh.quaternion.copy(rotation);
+  S.mesh.position.copy(center).sub(motion.center.clone().applyQuaternion(rotation));
+  colorize(st.gid, motion.sg);
+  grid.visible = false; toolsGroup.visible = true;
+  const punchZ = stage.kind === 'withdraw'
+    ? motion.tip + (motion.raised - motion.tip) * punchRetractProgress(progress) : motion.raised;
+  S.punchMeshes.forEach(mesh => { mesh.position.z = punchZ; });
+  motion.bases.forEach((base, mesh) => { mesh.position.copy(base); mesh.visible = true; });
+  const exchange = toolExchange(progress), travel = Math.max(120, st.ev.stack?.length || 0);
+  if (stage.kind === 'tools') {
+    if (motion.ghost) {
+      motion.ghost.punch.position.x = -travel * exchange.outgoing;
+      motion.ghost.die.position.y = -travel * exchange.outgoing;
+      motion.ghost.root.visible = progress < 0.5;
+    }
+    if (motion.changes.punch) S.punchToolMeshes.forEach(mesh => {
+      mesh.position.x += travel * (1 - exchange.incoming); mesh.visible = progress >= 0.5;
+    });
+    if (motion.changes.die) S.dieMeshes.forEach(mesh => {
+      mesh.position.y -= travel * (1 - exchange.incoming); mesh.visible = progress >= 0.5;
+    });
+  } else if (motion.clamps) {
+    if (motion.ghost) {
+      motion.ghost.clamps.position.y = -80 * exchange.outgoing;
+      motion.ghost.root.visible = progress < 0.5;
+    }
+    S.clampMeshes.forEach(mesh => { mesh.position.y -= 80 * (1 - exchange.incoming); mesh.visible = progress >= 0.5; });
+  }
+  // The tool segment bases include their raised Z, but withdrawal starts with the punch at the completed stroke.
+  if (stage.kind === 'withdraw') S.punchMeshes.forEach(mesh => { mesh.position.z = punchZ; });
+  const beforeSettings = ['tools', 'handles', 'flip', 'rotate'].includes(stage.kind);
+  const gauge = interpolateGauge(motion.gaugeFrom, motion.gaugeTo, stage.kind === 'settings' ? progress : beforeSettings ? 0 : 1);
+  gaugeGroup.position.set(0, gauge.y - st.b.R, gauge.z);
+  S.fingerGroups.forEach((group, i) => { group.position.set(gauge.fingers[i], gauge.foot, gauge.height); });
+  if (S.dimLine) S.dimLine.scale.y = Math.max(0.001, gauge.y);
+  $('gAlert').hidden = true; $('cAlert').hidden = true;
+}
 function setGuided(enabled) {
   const wasEnabled = Guide.enabled;
   Guide.enabled = enabled;
   document.documentElement.classList.toggle('guide-open', enabled);
   $('bGuide').setAttribute('aria-pressed', String(enabled));
   S.playing = false;
+  clearGuideMotion();
   if (!enabled) {
     $('app').hidden = false;
     $('main').prepend($('stage'));
     $('guidePage').hidden = true;
     selectTab('Steps');
-    if (S.steps.length) updateBar();
+    if (S.steps.length) { applyAll(); updateBar(); }
     if (wasEnabled) $('paneSteps').querySelector('.step[aria-current="true"]')?.focus();
     return;
   }
   const previousStage = Guide.stages[Guide.index];
+  Guide.cameraBend = null;
   S.unfold = false;
   Guide.stages = buildGuidedStages(S.steps);
   Guide.index = guideEntryIndex(Guide.stages, S.stepIdx, previousStage);
@@ -969,13 +1122,20 @@ function syncGuidedPage() {
 }
 function showGuideStage() {
   const stage = Guide.stages[Guide.index];
-  if (!stage) return;
-  selectStep(stage.i);
-  if (stage.kind === 'restore' || stage.kind === 'complete') { setHead(1); applyAll(); updateBar(); }
+  if (!stage || $('bGuide').disabled) return;
+  S.playing = false; clearGuideMotion(); S.stepIdx = stage.i;
+  setHead(['withdraw', 'restore', 'complete'].includes(stage.kind) ? 1 : 0);
+  prepareGuideMotion(stage);
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  Guide.progress = stage.kind === 'complete' || (reduced && stage.kind !== 'bend') ? 1 : 0;
+  Guide.started = performance.now();
+  S.playing = !reduced && stage.kind !== 'bend' && stage.kind !== 'complete';
+  applyAll(); updateBar();
   renderGuide();
   $('guideTitle').focus();
 }
 function guideBy(delta) {
+  if ($('bGuide').disabled) return;
   const next = $('guideNext');
   if (delta > 0 && next && next.disabled) return;
   Guide.index = clamp(Guide.index + delta, 0, Guide.stages.length - 1);
@@ -988,7 +1148,7 @@ function renderGuide() {
   const content = document.createElement('div'); content.className = 'guide-content';
   el.replaceChildren(content);
   $('guideFile').textContent = S.name;
-  const picker = $('guideStepSel'); picker.replaceChildren();
+  const picker = $('guideStepSel'); picker.replaceChildren(); picker.disabled = $('bGuide').disabled;
   let group;
   Guide.stages.forEach((entry, index) => {
     if (!group || group.dataset.i !== String(entry.i)) {
@@ -1012,6 +1172,7 @@ function renderGuide() {
   progress.setAttribute('aria-label', 'Walkthrough progress'); content.append(progress);
   const title = text('h2', stage.title); title.id = 'guideTitle'; title.tabIndex = -1;
   text('p', 'Simulation only. This walkthrough does not control the brake or verify a physical setup. Follow shop procedures and review all warnings.', 'hint');
+  text('p', 'Setup motions are illustrative, not clearance-checked handling paths. Use Play to pause or replay, or drag the action slider.', 'hint');
   const rows = [];
   switch (stage.kind) {
     case 'tools':
@@ -1048,6 +1209,9 @@ function renderGuide() {
       break;
     case 'bend':
       text('p', 'Use Play below the 3D view to preview the stroke and inspect clearance. Continue manually to the next setup; playback never marks a physical bend as completed.');
+      break;
+    case 'withdraw':
+      text('p', 'The punch retracts first; the formed part is then withdrawn without undoing the bend. Review the next setup before continuing.');
       break;
     case 'complete':
       text('p', 'End of the bend plan. Use Jump to step to revisit any setup. No physical operations have been verified.');
@@ -1195,8 +1359,14 @@ addEventListener('keydown', event => { if (event.key === 'Escape' && Guide.enabl
 ['Steps', 'Drawing', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
 function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { renderSteps(); if (S.view === 'brake') setHead(u ? 1 : 0); applyAll(); updateBar(); } }
 $('bPlay').onclick = () => {
-  if (!S.model) return; const N = S.steps.length;
+  if (!S.model || (Guide.enabled && $('bGuide').disabled)) return; const N = S.steps.length;
   if (S.playing) { S.playing = false; updateBar(); return; }
+  if (Guide.enabled && Guide.motion) {
+    if (Guide.motion.stage.kind === 'complete') return;
+    if (Guide.progress >= 1) Guide.progress = 0;
+    Guide.started = performance.now() - Guide.progress * Guide.motion.duration;
+    S.playing = true; applyAll(); updateBar(); return;
+  }
   if (S.view === 'part') { if (!S.unfold && S.tt >= N - 1e-6) S.tt = 0; if (S.unfold && S.tt <= 1e-6) S.tt = N; }
   else { const h = S.h == null ? S.p : S.h; if (!S.unfold && h >= 1) setHead(0); if (S.unfold && h <= 0) setHead(1); }
   S.playing = true; updateBar();
@@ -1210,8 +1380,9 @@ function stepBy(d) {
 }
 $('bPrev').onclick = () => stepBy(-1); $('bNext').onclick = () => stepBy(1);
 $('slider').addEventListener('input', e => {
-  if (!S.model) return; S.playing = false; const N = S.steps.length, v = +e.target.value / 1000;
-  if (S.view === 'part') { S.tt = S.unfold ? N - v : v; S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1); } else { setHead(S.unfold ? 1 - v : v); }
+  if (!S.model || (Guide.enabled && $('bGuide').disabled)) return; S.playing = false; const N = S.steps.length, v = +e.target.value / 1000;
+  if (Guide.enabled && Guide.motion) Guide.progress = v;
+  else if (S.view === 'part') { S.tt = S.unfold ? N - v : v; S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1); } else { setHead(S.unfold ? 1 - v : v); }
   applyAll(); updateBar();
 });
 addEventListener('keydown', e => { if (e.target.closest('button, input, select, textarea, [role="button"]')) return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
