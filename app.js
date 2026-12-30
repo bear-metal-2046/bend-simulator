@@ -7,6 +7,9 @@ import { OutputPass } from './addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from './addons/environments/RoomEnvironment.js';
 import { initDrawingTab } from './drawtab.js';
 import { renderInventory, applyLibrary } from './inventory.js';
+import { buildGuidedStages, guideEntryIndex, guidedToolChanges, guidedToolLayoutChanges } from './guided.mjs';
+import { brakeFrame, makePartMotion, stagingPosition, toolExchange, moveToolExchange, describeToolLayout, matchToolLayout, moveToolLayout, interpolateGauge, punchRetractProgress } from './guided-motion.mjs';
+import { createToolLabel, createToolCallouts, toolSetupDetails } from './tool-labels.mjs';
 
 const SM = window.SM, $ = id => document.getElementById(id);
 const IN = 25.4, R2D = 180 / Math.PI;
@@ -43,6 +46,8 @@ function saveCfg() { try { localStorage.setItem('titanBendCfg', JSON.stringify(S
 
 let drawingTab = null;
 const S = { cfg: loadCfg(), occt: null, model: null, plan: null, steps: [], view: 'brake', unfold: false, tt: 0, p: 0, stepIdx: 0, playing: false, cam: '3d', name: '', geo: null, mesh: null, planWorker: null, planResolve: null, planRequest: 0, planProgress: 0 };
+const Guide = { enabled: false, stages: [], index: 0, progress: 0, started: 0, motion: null, cameraBend: null };
+let toolLabelsVisible = true;
 
 /* ---------------- three.js stage ---------------- */
 const vp = $('vp');
@@ -52,6 +57,7 @@ renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
 vp.insertBefore(renderer.domElement, vp.firstChild);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, 1, 1, 8000); camera.up.set(0, 0, 1);
+const toolCallouts = createToolCallouts($('toolCallouts'));
 const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.dampingFactor = 0.12;
 scene.add(new THREE.HemisphereLight(0xffffff, 0x556677, 1.1));
 const k1 = new THREE.DirectionalLight(0xffffff, 1.6); k1.position.set(300, -400, 600); scene.add(k1);
@@ -115,7 +121,7 @@ function readTheme() {
   $('legend').innerHTML = `<span><i style="background:#${C.base.getHexString()}"></i>Base (fixed)</span><span><i style="background:#${C.flat.getHexString()}"></i>Flange</span><span><i style="background:#${C.accent.getHexString()}"></i>Active bend</span><span><i style="background:#${C.aSide.getHexString()}"></i>A side</span>`;
 }
 function resize() {
-  const w = vp.clientWidth, h = Math.max(vp.clientHeight, 200);
+  const w = Math.max(vp.clientWidth, 1), h = Math.max(vp.clientHeight, 1);
   renderer.setSize(w, h, false); renderer.domElement.style.width = '100%'; renderer.domElement.style.height = '100%';
   camera.aspect = w / h; camera.updateProjectionMatrix();
   if (typeof Look !== 'undefined' && Look.composer) { Look.composer.setSize(w, h); } if (typeof S !== 'undefined') S.dirty = true;
@@ -177,6 +183,13 @@ const Recent = (() => {
   };
 })();
 function setStatus(t) {
+  S.playing = false;
+  clearGuideMotion();
+  $('bGuide').disabled = true;
+  if (Guide.enabled) {
+    $('bPlay').disabled = $('slider').disabled = $('guideStepSel').disabled = true;
+    $('guide').querySelectorAll('button').forEach(button => { button.disabled = true; });
+  }
   $('loading').hidden = false;
   $('loadingText').textContent = t;
   $('planProgress').hidden = true;
@@ -205,6 +218,8 @@ function setPlanProgress(fraction, details) {
   $('planProgressText').textContent = `Approx. ${value}% of this search${pass} \u00b7 ${label}${count}`;
 }
 function showError(msg) {
+  closeGuidedPage();
+  $('bGuide').disabled = true;
   $('loading').hidden = true;
   $('paneSteps').innerHTML = `<p class="note bad">${msg}</p><p class="hint">Use a STEP file of the folded part as a solid body (AP203/AP214/AP242). Flat patterns and surface models will not work.</p>`;
   selectTab('Steps');
@@ -366,6 +381,9 @@ async function recompute(fresh) {
   catch (error) { setStatus('Could not plan bends: ' + (error.message || String(error))); return false; }
 }
 async function recomputeImpl(fresh) {
+  S.playing = false;
+  clearGuideMotion();
+  Guide.cameraBend = null;
   S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });   // goosenecks fixed one way round in Setup (auto: the planner picks per bend)
   const m = S.model, mat = SM.matchMaterial(S.cfg, m.t, m);
   SM.buildKinematics(m, mat.k);
@@ -399,9 +417,14 @@ async function recomputeImpl(fresh) {
   edgeDists();
   if (fresh) { S.tt = 0; setHead(0); S.stepIdx = 0; S.playing = false; setupDisplay(); }
   S.stepIdx = clamp(S.stepIdx, 0, S.steps.length - 1);
+  Guide.stages = buildGuidedStages(S.steps);
+  Guide.index = Math.max(0, Guide.stages.findIndex(stage => stage.i === S.stepIdx));
+  $('bGuide').disabled = !S.steps.length;
+  if (Guide.enabled) { S.playing = false; setHead(0); }
   renderSteps(); renderSetup(); applyAll(); updateBar();
   if (drawingTab) drawingTab.invalidate();
   $('loading').hidden = true;
+  if (Guide.enabled) showGuideStage(); else syncGuidedPage();
   return true;
 }
 function buildGeometry() {
@@ -623,7 +646,8 @@ function updateShiftNote() {
 }
 function applyAll() {
   if (!S.model) return;
-  if (S.view === 'part') { S.hitV = null; applyPart(); $('gAlert').hidden = true; if ($('cAlert')) $('cAlert').hidden = true; } else { buildTools(); applyBrake(); }
+  if (Guide.enabled && Guide.motion) applyGuideMotion();
+  else if (S.view === 'part') { S.hitV = null; applyPart(); $('gAlert').hidden = true; if ($('cAlert')) $('cAlert').hidden = true; } else { buildTools(); applyBrake(); }
   updateShiftNote();
   const g = S.geo.attributes; g.position.needsUpdate = g.normal.needsUpdate = g.color.needsUpdate = true;
   placeSideTags(); updateReadout(); markSteps(); S.dirty = true;
@@ -637,15 +661,25 @@ function extrudeYZ(poly, L) {
 }
 const mkSteel = (hex, op) => { const m = new THREE.MeshStandardMaterial({ color: hex, metalness: 0.45, roughness: 0.4, transparent: op < 1, opacity: op }); m.userData.kind = 'steel'; return m; };
 let toolsKey = '', gaugeGroup = null;
-function buildTools() {
-  const st = S.steps[S.stepIdx], b = st.b, die = st.ev.die, L = st.ev.stack ? st.ev.stack.length : 50;
-  const key = [S.stepIdx, !!S.cfg.machine.handlesDown, !!st.ev.handlesOff, JSON.stringify([st.ev.stack, st.ev.dieStack]), b.fingerPos || 'low', (b.fingerZ || 0).toFixed(2), (b.toolOff || 0).toFixed(1), JSON.stringify(b.toolBlocks || ''), JSON.stringify(b.dieBlocks || ''), S.cfg.dies.map(d => d.width + ':' + d.height + ':' + d.v + ':' + d.angle).join(), b.punch.id + (b.punch.reliefBack ? '~back' : ''), b.R.toFixed(2), L.toFixed(1), JSON.stringify([S.cfg.machine.fingerWidth, S.cfg.machine.fingerHeight, S.cfg.machine.fingerBody, S.cfg.machine.fingerFoot, S.cfg.machine.fingerBelow, S.cfg.machine.slotW, S.cfg.machine.slotD]), S.cfg.punches.map(p => p.height + ':' + p.throat + ':' + p.tipRadius).join()].join('|');
+function disposeSceneObjects(root) {
+  const geometries = new Set(), materials = new Set();
+  root.traverse(object => {
+    if (object.geometry) geometries.add(object.geometry);
+    if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach(material => materials.add(material));
+  });
+  geometries.forEach(geometry => geometry.dispose());
+  materials.forEach(material => material.dispose());
+  root.clear();
+}
+function buildTools(st = S.steps[S.stepIdx]) {
+  const b = st.b, die = st.ev.die, L = st.ev.stack ? st.ev.stack.length : 50;
+  const key = [st.i, !!S.cfg.machine.handlesDown, !!st.ev.handlesOff, JSON.stringify([st.ev.stack, st.ev.dieStack]), b.fingerPos || 'low', (b.fingerZ || 0).toFixed(2), (b.toolOff || 0).toFixed(1), JSON.stringify(b.toolBlocks || ''), JSON.stringify(b.dieBlocks || ''), S.cfg.dies.map(d => d.width + ':' + d.height + ':' + d.v + ':' + d.angle).join(), b.punch.id + (b.punch.reliefBack ? '~back' : ''), b.R.toFixed(2), L.toFixed(1), JSON.stringify([S.cfg.machine.fingerWidth, S.cfg.machine.fingerHeight, S.cfg.machine.fingerBody, S.cfg.machine.fingerFoot, S.cfg.machine.fingerBelow, S.cfg.machine.slotW, S.cfg.machine.slotD]), S.cfg.punches.map(p => p.height + ':' + p.throat + ':' + p.tipRadius).join()].join('|');
   if (key === toolsKey && toolsGroup.children.length) return;
   toolsKey = key;
-  while (toolsGroup.children.length) { const o = toolsGroup.children.pop(); o.geometry && o.geometry.dispose(); }
+  disposeSceneObjects(toolsGroup);
   const addMesh = (geo, color, edge) => { const mm = new THREE.Mesh(geo, mkSteel(color, 1)); toolsGroup.add(mm); if (edge) { const ls = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x1b2227, transparent: true, opacity: 0.55 })); mm.add(ls); } return mm; };
   const blocks = b.toolBlocks && b.toolBlocks.length ? b.toolBlocks : [{ c: b.toolOff || 0, len: L }];
-  S.punchMeshes = []; S.frameMeshes = [];
+  S.punchMeshes = []; S.frameMeshes = []; S.punchToolMeshes = []; S.dieMeshes = []; S.clampMeshes = []; S.fingerGroups = [];
   // each block is drawn as the separate segments it is made of (e.g. a 2 in and a 1.5 in punch), with a thin seam between them
   const segsOf = (len, st) => {
     const groups = !st ? [] : st.split ? st.split : [st.parts];
@@ -655,12 +689,26 @@ function buildTools() {
   };
   const eachSeg = (c, len, st, fn) => { const r = segsOf(len, st); let x = c - len / 2; r.segs.forEach(l => { fn(x + l / 2, Math.max(1, l - 0.6)); x += l + r.gap; }); };
   const addDie = (c, len) => eachSeg(c, len, st.ev.dieStack || st.ev.stack, (cc, l) => {   // die body + its 0.5 x 0.5 in tang in the slot
-    addMesh(extrudeYZ(SM.dieProfile(die), l), 0x7d8a94, true).position.x = cc; addMesh(new THREE.BoxGeometry(l, 12.7, 12.7).translate(0, 0, -die.height - 6.35), 0x6f7c86, true).position.x = cc; });
+    const body = addMesh(extrudeYZ(SM.dieProfile(die), l), 0x7d8a94, true);
+    const tang = addMesh(new THREE.BoxGeometry(l, 12.7, 12.7).translate(0, 0, -die.height - 6.35), 0x6f7c86, true);
+    body.position.x = tang.position.x = cc; S.dieMeshes.push(body, tang); });
   (b.dieBlocks || []).forEach(dbk => addDie(dbk.c, dbk.len));
   blocks.forEach(bl => {   // the tooling may be slid along the bend line or split into separate blocks
     if (!b.dieBlocks) addDie(bl.c, bl.len);
-    eachSeg(bl.c, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); });
+    eachSeg(bl.c, bl.len, st.ev.stack, (cc, l) => { const pm = addMesh(extrudeYZ(SM.punchProfile(b.punch, 0), l), 0x9aa7b1, true); pm.position.x = cc; S.punchMeshes.push(pm); S.punchToolMeshes.push(pm); });
   });
+  const punchDetails = toolSetupDetails(st.ev.stack, blocks);
+  const dieDetails = toolSetupDetails(st.ev.dieStack || st.ev.stack, b.dieBlocks || blocks);
+  const labelTool = (mesh, role, name, details, z) => {
+    if (!mesh) return;
+    const label = createToolLabel(role, name, details);
+    label.position.set(0, 0, z);
+    label.visible = toolLabelsVisible;
+    mesh.add(label);
+  };
+  labelTool(S.punchToolMeshes[0], 'PUNCH', b.punch.name, punchDetails, (b.punch.height || 100) * 0.6);
+  labelTool(S.dieMeshes[0], 'DIE', die.name, dieDetails, -die.height * 0.55);
+  $('toolNames').textContent = `Punch: ${b.punch.name}. ${punchDetails.join('. ')}. Die: ${die.name}. ${dieDetails.join('. ')}.`;
   // back gauge: bar + two flat-faced fingers, front faces at y = R
   
   { // the T-slot base the dies sit on (measured from the team's CAD: 2.362 in wide, 1.19 in tall, 0.5 in slot for the die tang); below it the machine is drawn as a plain block
@@ -683,9 +731,9 @@ function buildTools() {
       inner.add(mk(PH.mount, 0x55606a, true)); PH.plates.forEach(p => inner.add(mk(p, 0x7a858f, true)));
       const down = !!S.cfg.machine.handlesDown, axisZ = 145.0;
       if (st.ev.handlesOff) PH.handleX.forEach(hx => {   // button head cap screws in place of the handles for this bend
-        const hd = new THREE.Mesh(new THREE.CylinderGeometry(5.55, 5.55, 3.4, 20), mkSteel(0x2a2e33, 1)); hd.position.set(hx, -14.6 - 1.7, axisZ); inner.add(hd); });
+        const hd = new THREE.Mesh(new THREE.CylinderGeometry(5.55, 5.55, 3.4, 20), mkSteel(0x2a2e33, 1)); hd.position.set(hx, -14.6 - 1.7, axisZ); inner.add(hd); S.clampMeshes.push(hd); });
       else PH.handleX.forEach(hx => { const piv = new THREE.Group(); piv.position.set(hx, 0, axisZ); if (down) piv.rotation.y = Math.PI;
-        PH.handle.forEach((p, k) => { const mm = mk(p, k === 1 ? 0x22272c : 0xa9b3bb, false); mm.position.set(0, 0, -axisZ); piv.add(mm); }); inner.add(piv); });
+        PH.handle.forEach((p, k) => { const mm = mk(p, k === 1 ? 0x22272c : 0xa9b3bb, false); mm.position.set(0, 0, -axisZ); piv.add(mm); }); inner.add(piv); S.clampMeshes.push(piv); });
       holder.position.x = tc; toolsGroup.add(holder); S.punchMeshes.push(holder);
     }
     // bed plate under the base and the two side frames behind the die (team's CAD, T-SlotBase.stp)
@@ -703,7 +751,7 @@ function buildTools() {
   const blockPoly = [[R - foot, -below], [R + body - sd, -below], [R + body - sd, fh], [R, fh], [R, 0], [R - foot, 0]];
   const tangPoly = [[R + body - sd, -below], [yc, -below]].concat(arc, [[yc, fh], [R + body - sd, fh]]);
   (b.fingers.length ? b.fingers : [0]).forEach(fx => {
-    const fg = new THREE.Group(); fg.position.x = fx; gaugeGroup.add(fg);
+    const fg = new THREE.Group(); fg.position.x = fx; gaugeGroup.add(fg); S.fingerGroups.push(fg);
     if (b.fingerPos === 'toe') { fg.position.y = foot; fg.position.z = gaugeHeight(b); }   // bottom position: the sheet touches the lower edge, the upper edge stands 1 in behind it
     const mk = (poly, w, x0) => { const mm = put(addMesh(extrudeYZ(poly, w).translate(x0, 0, 0), 0xc7ccd1, true), fg); S.fingerMats.push(mm.material); return mm; };
     mk(blockPoly, 2 * half, 0); const tw = half - sw; mk(tangPoly, tw, sw + tw / 2); mk(tangPoly, tw, -(sw + tw / 2));
@@ -757,6 +805,15 @@ function updateBar() {
   if (!S.model) return;
   const N = S.steps.length, lab = $('barLab'), sl = $('slider');
   $('bPlay').innerHTML = S.playing ? '&#10073;&#10073;' : '&#9654;';
+  const stage = Guide.enabled && Guide.motion?.stage;
+  $('bPlay').disabled = sl.disabled = !!stage && stage.kind === 'complete';
+  $('bPlay').setAttribute('aria-label', S.playing ? 'Pause' : stage && Guide.progress >= 1 ? 'Replay action' : 'Play');
+  sl.setAttribute('aria-label', stage ? stage.title + ' progress' : 'Progress');
+  if (stage) {
+    sl.max = 1000; sl.value = Math.round(Guide.progress * 1000);
+    lab.textContent = `${stage.title} \u00b7 ${Math.round(Guide.progress * 100)}%`;
+    return;
+  }
   if (S.view === 'part') {
     sl.max = N * 1000; sl.value = (S.unfold ? N - S.tt : S.tt) * 1000 / 1;
     sl.value = Math.round((S.unfold ? (N - S.tt) : S.tt) * 1000);
@@ -775,7 +832,10 @@ function tick(t) {
   const dt = Math.min(0.05, (t - lastT) / 1000 || 0); lastT = t;
   if (S.model && S.playing) {
     const N = S.steps.length;
-    if (S.view === 'part') {
+    if (Guide.enabled && Guide.motion) {
+      Guide.progress = clamp((t - Guide.started) / Guide.motion.duration, 0, 1);
+      if (Guide.progress >= 1) S.playing = false;
+    } else if (S.view === 'part') {
       const speed = 0.55, dir = S.unfold ? -1 : 1;
       S.tt = clamp(S.tt + dir * speed * dt, 0, N);
       S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1) || 0;
@@ -787,6 +847,7 @@ function tick(t) {
     applyAll(); updateBar();
   }
   if (controls.update() || S.dirty) { S.dirty = false;
+    toolCallouts.update(scene, camera, vp.clientWidth, vp.clientHeight);
     // a side frame between the camera and the part (looking along the bed from outside it) is hidden so it does not block the view
     (S.frameMeshes || []).forEach(fm => { const dx = camera.position.x - fm.position.x, sd = Math.sign(fm.position.x - controls.target.x); fm.visible = !(sd * dx > 0 && Math.abs(dx) > 1.2 * Math.abs(camera.position.y - controls.target.y)); });
     catcher.visible = Look.real && grid.visible;
@@ -912,6 +973,296 @@ function renderSteps() {
     b.addEventListener('click', go); b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') go(ev); }); });
   if ($('ordReset')) $('ordReset').onclick = () => { writeOrder(S.orderSrc === 'proven' ? { n: S.steps.length, off: true } : null); toolsKey = ''; recompute(false); };
   markSteps();
+  renderGuide();
+}
+/* ---------------- guided walkthrough ---------------- */
+function clearGuideMotion() {
+  if (!Guide.motion) return;
+  const ghost = Guide.motion.ghost;
+  if (ghost) { scene.remove(ghost.root); disposeSceneObjects(ghost.root); }
+  Guide.motion = null;
+  toolsKey = '';
+}
+function guideGaugeState(st, fraction) {
+  const xr = gaugeXR(st), toe = st.b.fingerPos === 'toe';
+  return {
+    y: st.b.R + gaugeDY(st, fraction), z: xr.dr,
+    foot: toe ? FOOT() : 0, height: toe ? gaugeHeight(st.b) : 0,
+    fingers: st.b.fingers.length ? st.b.fingers.slice() : [0]
+  };
+}
+function prepareGuideMotion(stage) {
+  const st = S.steps[stage.i], previous = S.steps[stage.i - 1];
+  const after = ['withdraw', 'restore', 'complete'].includes(stage.kind);
+  const bp = SM.brakePose(S.model, st.g, st.formedBefore, after ? 1 : 0, st.b.flip, st.ev.die, []);
+  const frame = brakeFrame(bp, st.b.xc);
+  const box = new THREE.Box3().setFromBufferAttribute(new THREE.BufferAttribute(bp.pose.pos, 3));
+  const center = box.getCenter(new THREE.Vector3()), radius = Math.max(20, box.getSize(new THREE.Vector3()).length() / 2);
+  const seated = center.clone().applyMatrix4(frame), staging = stagingPosition(seated, radius);
+  const to = new THREE.Quaternion().setFromRotationMatrix(frame);
+  let from = to.clone();
+  if (previous && !after) {
+    const old = SM.brakePose(S.model, previous.g, previous.formedBefore, 1, previous.b.flip, previous.ev.die, []);
+    from.setFromRotationMatrix(brakeFrame(old, previous.b.xc));
+  }
+  const raised = SM.brakePose(S.model, st.g, st.formedBefore, 0, st.b.flip, st.ev.die, []).innerApexZ + 26;
+  const withHandles = (step, off) => ({ ...step, ev: { ...step.ev, handlesOff: !!off } });
+  const changes = guidedToolChanges(previous, st);
+  const layout = guidedToolLayoutChanges(previous, st);
+  const clamps = stage.kind === 'handles' || stage.kind === 'restore';
+  const source = stage.kind === 'tools' ? previous : clamps ? withHandles(st, stage.kind === 'restore' || previous?.ev.handlesOff) : null;
+  let ghost = null, sourcePunch = null, sourceDie = null;
+  if (source && (clamps || changes.punch || changes.die || layout.punch || layout.die)) {
+    toolsKey = ''; buildTools(source);
+    S.punchMeshes.forEach(mesh => { mesh.position.z = raised; });
+    scene.updateMatrixWorld(true);
+    if (!clamps && layout.punch && !changes.punch) sourcePunch = describeToolLayout(S.punchToolMeshes);
+    if (!clamps && layout.die && !changes.die) sourceDie = describeToolLayout(S.dieMeshes);
+    if (clamps || changes.punch || changes.die) {
+      ghost = { root: new THREE.Group(), punch: new THREE.Group(), die: new THREE.Group(), clamps: new THREE.Group() };
+      ghost.root.add(ghost.punch, ghost.die, ghost.clamps); scene.add(ghost.root);
+      if (clamps) S.clampMeshes.forEach(mesh => ghost.clamps.attach(mesh));
+      else {
+        if (changes.punch) S.punchToolMeshes.forEach(mesh => ghost.punch.attach(mesh));
+        if (changes.die) S.dieMeshes.forEach(mesh => ghost.die.attach(mesh));
+      }
+    }
+  }
+  const handlesOff = stage.kind === 'tools' ? previous?.ev.handlesOff : ['restore', 'complete'].includes(stage.kind) ? false : st.ev.handlesOff;
+  toolsKey = ''; buildTools(withHandles(st, handlesOff));
+  S.punchMeshes.forEach(mesh => { mesh.position.z = raised; });
+  const bases = new Map([...S.punchToolMeshes, ...S.dieMeshes, ...S.clampMeshes].map(mesh => [mesh, mesh.position.clone()]));
+  const punchLayout = sourcePunch && matchToolLayout(sourcePunch, S.punchToolMeshes);
+  const dieLayout = sourceDie && matchToolLayout(sourceDie, S.dieMeshes);
+  const layoutUnavailable = [sourcePunch && !punchLayout && 'punch', sourceDie && !dieLayout && 'die'].filter(Boolean);
+  const gaugeTo = guideGaugeState(st, after ? 1 : 0);
+  const gaugeFrom = after ? gaugeTo : previous ? guideGaugeState(previous, 1) : {
+    ...gaugeTo, y: gaugeTo.y + 100, z: gaugeTo.z + 40
+  };
+  const sg = new Array(S.model.groups.length).fill(0);
+  st.formedBefore.forEach(gid => { sg[gid] = 1; }); if (after) sg[st.gid] = 1;
+  Guide.motion = {
+    stage, pose: bp.pose, center, raised, tip: bp.innerApexZ,
+    sample: makePartMotion(from, to, staging, seated, {
+      flip: st.flipPart, rotate: st.rotate, normal: new THREE.Vector3(...S.model.panels[S.model.root].n).normalize()
+    }),
+    ghost, bases, changes, clamps, punchLayout, dieLayout, layoutUnavailable, gaugeFrom, gaugeTo, sg,
+    duration: stage.kind === 'bend' ? 3000 : stage.kind === 'tools' || stage.kind === 'withdraw' ? 2200 : 1800
+  };
+  if (Guide.cameraBend !== stage.i) {
+    Guide.cameraBend = stage.i;
+    const target = seated.clone().add(staging).multiplyScalar(0.5), extent = radius + seated.distanceTo(staging) / 2 + 40;
+    camera.fov = 32; camera.updateProjectionMatrix();
+    const distance = extent / Math.sin(16 * Math.PI / 180) / Math.min(1, Math.max(0.2, vp.clientWidth / vp.clientHeight));
+    controls.target.copy(target); camera.position.copy(target).addScaledVector(new THREE.Vector3(1, -1.7, 1.1).normalize(), distance);
+    controls.update();
+  }
+}
+function applyGuideMotion() {
+  const motion = Guide.motion, stage = motion.stage, st = S.steps[stage.i], progress = Guide.progress;
+  if (stage.kind === 'bend') { setHead(progress); applyBrake(); return; }
+  S.pos.set(motion.pose.pos); S.nor.set(motion.pose.nor); S.hitV = null;
+  const { rotation, center } = motion.sample(stage.kind, progress);
+  S.mesh.quaternion.copy(rotation);
+  S.mesh.position.copy(center).sub(motion.center.clone().applyQuaternion(rotation));
+  colorize(st.gid, motion.sg);
+  grid.visible = false; toolsGroup.visible = true;
+  const punchZ = stage.kind === 'withdraw'
+    ? motion.tip + (motion.raised - motion.tip) * punchRetractProgress(progress) : motion.raised;
+  S.punchMeshes.forEach(mesh => { mesh.position.z = punchZ; });
+  motion.bases.forEach((base, mesh) => { mesh.position.copy(base); mesh.visible = true; });
+  const exchange = toolExchange(progress), travel = Math.max(120, st.ev.stack?.length || 0);
+  if (stage.kind === 'tools') {
+    if (motion.ghost) {
+      motion.ghost.root.visible = progress < 0.5;
+    }
+    if (motion.changes.punch) moveToolExchange(motion.ghost?.punch, S.punchToolMeshes, motion.bases, exchange, travel, progress);
+    if (motion.changes.die) moveToolExchange(motion.ghost?.die, S.dieMeshes, motion.bases, exchange, travel, progress);
+    if (motion.punchLayout) moveToolLayout(motion.punchLayout, motion.bases, progress);
+    if (motion.dieLayout) moveToolLayout(motion.dieLayout, motion.bases, progress);
+  } else if (motion.clamps) {
+    if (motion.ghost) {
+      motion.ghost.clamps.position.y = -80 * exchange.outgoing;
+      motion.ghost.root.visible = progress < 0.5;
+    }
+    S.clampMeshes.forEach(mesh => { mesh.position.y -= 80 * (1 - exchange.incoming); mesh.visible = progress >= 0.5; });
+  }
+  // The tool segment bases include their raised Z, but withdrawal starts with the punch at the completed stroke.
+  if (stage.kind === 'withdraw') S.punchMeshes.forEach(mesh => { mesh.position.z = punchZ; });
+  const beforeSettings = ['tools', 'handles', 'flip', 'rotate'].includes(stage.kind);
+  const gauge = interpolateGauge(motion.gaugeFrom, motion.gaugeTo, stage.kind === 'settings' ? progress : beforeSettings ? 0 : 1);
+  gaugeGroup.position.set(0, gauge.y - st.b.R, gauge.z);
+  S.fingerGroups.forEach((group, i) => { group.position.set(gauge.fingers[i], gauge.foot, gauge.height); });
+  if (S.dimLine) S.dimLine.scale.y = Math.max(0.001, gauge.y);
+  $('gAlert').hidden = true; $('cAlert').hidden = true;
+}
+function setGuided(enabled) {
+  const wasEnabled = Guide.enabled;
+  Guide.enabled = enabled;
+  document.documentElement.classList.toggle('guide-open', enabled);
+  $('bGuide').setAttribute('aria-pressed', String(enabled));
+  S.playing = false;
+  clearGuideMotion();
+  if (!enabled) {
+    $('app').hidden = false;
+    $('main').prepend($('stage'));
+    $('guidePage').hidden = true;
+    selectTab('Steps');
+    if (S.steps.length) { applyAll(); updateBar(); }
+    if (wasEnabled) $('paneSteps').querySelector('.step[aria-current="true"]')?.focus();
+    return;
+  }
+  const previousStage = Guide.stages[Guide.index];
+  Guide.cameraBend = null;
+  S.unfold = false;
+  Guide.stages = buildGuidedStages(S.steps);
+  Guide.index = guideEntryIndex(Guide.stages, S.stepIdx, previousStage);
+  renderSteps();
+  $('guidePage').hidden = false;
+  $('guideStage').append($('stage'));
+  $('app').hidden = true;
+  setView('brake', true);
+  showGuideStage();
+}
+function openGuidedPage() {
+  if ($('bGuide').disabled) return;
+  if (location.hash !== '#guided') history.pushState({ ...history.state, guidedPage: true }, '', '#guided');
+  setGuided(true);
+}
+function closeGuidedPage() {
+  setGuided(false);
+  if (location.hash !== '#guided') return;
+  if (history.state?.guidedPage) history.back();
+  else history.replaceState(history.state, '', location.pathname + location.search);
+}
+function syncGuidedPage() {
+  if (location.hash === '#guided') {
+    if (!Guide.enabled && !$('bGuide').disabled) setGuided(true);
+  } else if (Guide.enabled) setGuided(false);
+}
+function showGuideStage() {
+  const stage = Guide.stages[Guide.index];
+  if (!stage || $('bGuide').disabled) return;
+  S.playing = false; clearGuideMotion(); S.stepIdx = stage.i;
+  setHead(['withdraw', 'restore', 'complete'].includes(stage.kind) ? 1 : 0);
+  prepareGuideMotion(stage);
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  Guide.progress = stage.kind === 'complete' || (reduced && stage.kind !== 'bend') ? 1 : 0;
+  Guide.started = performance.now();
+  S.playing = !reduced && stage.kind !== 'bend' && stage.kind !== 'complete';
+  applyAll(); updateBar();
+  renderGuide();
+  $('guideTitle').focus();
+}
+function guideBy(delta) {
+  if ($('bGuide').disabled) return;
+  const next = $('guideNext');
+  if (delta > 0 && next && next.disabled) return;
+  Guide.index = clamp(Guide.index + delta, 0, Guide.stages.length - 1);
+  showGuideStage();
+}
+function renderGuide() {
+  if (!Guide.enabled || !Guide.stages.length) return;
+  const stage = Guide.stages[Guide.index], st = S.steps[stage.i], b = st.b;
+  const el = $('guide'), xr = gaugeXR(st), mv = gaugeMove(st);
+  const content = document.createElement('div'); content.className = 'guide-content';
+  el.replaceChildren(content);
+  $('guideFile').textContent = S.name;
+  const picker = $('guideStepSel'); picker.replaceChildren(); picker.disabled = $('bGuide').disabled;
+  let group;
+  Guide.stages.forEach((entry, index) => {
+    if (!group || group.dataset.i !== String(entry.i)) {
+      group = document.createElement('optgroup'); group.dataset.i = entry.i;
+      group.label = `Bend ${entry.i + 1} / Bend line ${S.steps[entry.i].gid + 1}`;
+      picker.append(group);
+    }
+    const option = document.createElement('option');
+    option.value = index; option.textContent = `${index + 1}. ${entry.title}`;
+    group.append(option);
+  });
+  picker.value = Guide.index;
+  const text = (tag, value, cls) => {
+    const node = document.createElement(tag); node.textContent = value;
+    if (cls) node.className = cls;
+    content.append(node); return node;
+  };
+  text('p', `Bend ${stage.i + 1} of ${S.steps.length} / Bend line ${st.gid + 1} / Step ${Guide.index + 1} of ${Guide.stages.length}`, 'hint');
+  const progress = document.createElement('progress');
+  progress.max = Guide.stages.length; progress.value = Guide.index + 1;
+  progress.setAttribute('aria-label', 'Walkthrough progress'); content.append(progress);
+  const title = text('h2', stage.title); title.id = 'guideTitle'; title.tabIndex = -1;
+  text('p', 'Simulation only. This walkthrough does not control the brake or verify a physical setup. Follow shop procedures and review all warnings.', 'hint');
+  text('p', 'Setup motions are illustrative, not clearance-checked handling paths. Use Play to pause or replay, or drag the action slider.', 'hint');
+  const rows = [];
+  switch (stage.kind) {
+    case 'tools':
+      text('p', stage.i ? 'Compare this setup with the previous bend. Update the tools, stacks and layout where they differ.' : 'Review the starting tools and their layout in the 3D view.');
+      if (Guide.motion?.layoutUnavailable.length) text('p', `The ${Guide.motion.layoutUnavailable.join(' and ')} repositioning cannot be animated for this layout. The view shows the final placement.`, 'note');
+      rows.push(['Punch', b.punch.name], ['Punch stack', st.ev.stack ? shortStack(st.ev.stack) : 'No stack fits'],
+        ['Die', st.ev.die.name], ['Die stack', st.ev.stack ? shortStack(st.ev.dieStack || st.ev.stack) : 'No stack fits']);
+      if (b.punch.throat) rows.push(['Relief faces', b.punch.reliefBack ? 'Back gauge' : 'Operator (front)']);
+      rows.push(['Layout', b.split ? `${b.toolBlocks.length} separate blocks; see the 3D view for spacing.` : `Tool offset: ${inch(b.toolOff || 0)}; see the 3D view.`]);
+      break;
+    case 'handles':
+      text('p', st.ev.handlesOff ? 'The plan requires a different clamp setup for clearance. Review the clamp warning below and the shop-approved procedure before proceeding.' : 'The previous bend required clamp handles off. Restore the normal approved clamp setup before continuing.');
+      break;
+    case 'restore':
+      text('p', 'The last bend required clamp handles off. After removing the part, restore the normal approved clamp setup following shop procedures.');
+      break;
+    case 'flip':
+      text('p', 'Flip the part over relative to the previous bend. Match the highlighted bend line and the A-side colors in the 3D view.');
+      break;
+    case 'rotate':
+      text('p', 'Rotate the part to align the next highlighted bend line with the tooling. Match the orientation in the 3D view.');
+      break;
+    case 'position':
+      text('p', `Align bend line ${st.gid + 1} with the tooling and check the sheet edge against the indicated gauge fingers.`);
+      if (b.shift) rows.push(['Position', `Slide toward the ${b.shift} end of the tooling as shown.`]);
+      if (b.fingersMoved) rows.push(['Fingers', 'Off center; match the positions in the 3D view.']);
+      if (b.fingersLevel) rows.push(['Contact', 'Both fingers on the wide straight edge, not the projecting tab.']);
+      rows.push(['Gauge edge', b.fingerPos === 'toe' ? 'G54 - lower edge' : 'G55 - upper edge']);
+      break;
+    case 'settings':
+      text('p', 'Review the settings for this bend, including any changes from the previous bend. Values are estimates, not a machine program.');
+      rows.push(['Bend angle', `${mang(st.angle).toFixed(0)} degrees`], ['Gauge X', inch(xr.x)], ['Gauge R', inch(xr.r)],
+        ['Gauge edge', b.fingerPos === 'toe' ? 'G54 - lower edge' : 'G55 - upper edge'],
+        ['Gauge retract', mv.d > 0 ? `${mv.d.toFixed(2)}" at ${mv.v} in/min, ${moveBefore(st) ? 'before the stroke' : 'during the bend'}` : 'None']);
+      break;
+    case 'bend':
+      text('p', 'Use Play below the 3D view to preview the stroke and inspect clearance. Continue manually to the next setup; playback never marks a physical bend as completed.');
+      break;
+    case 'withdraw':
+      text('p', 'The punch retracts first; the formed part is then withdrawn without undoing the bend. Review the next setup before continuing.');
+      break;
+    case 'complete':
+      text('p', 'End of the bend plan. Use Jump to step to revisit any setup. No physical operations have been verified.');
+      break;
+  }
+  const dl = document.createElement('dl'); dl.className = 'kv';
+  rows.forEach(([label, value]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = label; dd.textContent = value; dl.append(dt, dd);
+  });
+  content.append(dl);
+  // Use the editable card's warnings, including gauge overrides.
+  const card = $('paneSteps').querySelector(`.step[data-i="${st.i}"]`);
+  const warnings = card.querySelector('.chips');
+  const blocked = !st.ev.ok || !!card.querySelector('.chip.bad');
+  if (!S.plan.feasible) text('p', 'This plan contains blocked bends. Review the full plan before using any settings.', 'note bad');
+  if (warnings) content.append(warnings.cloneNode(true));
+  if (blocked) text('p', 'This bend is blocked. Correct the tooling or settings in the full plan before continuing past its preview.', 'note bad');
+  const actions = document.createElement('div'); actions.className = 'guide-actions'; el.append(actions);
+  const button = (label, action, primary = false) => {
+    const node = document.createElement('button'); node.className = 'btn' + (primary ? ' primary' : '');
+    node.textContent = label; node.onclick = action; actions.append(node); return node;
+  };
+  button('Previous', () => guideBy(-1)).disabled = Guide.index === 0;
+  if (stage.kind === 'complete') button('Restart walkthrough', () => { Guide.index = 0; showGuideStage(); }, true);
+  else {
+    const lastBend = stage.kind === 'bend' && stage.i === S.steps.length - 1;
+    const next = button(lastBend ? 'Finish review' : stage.kind === 'bend' ? 'Next setup' : 'Next', () => guideBy(1), true);
+    next.id = 'guideNext'; next.disabled = stage.kind === 'bend' && blocked;
+  }
 }
 /* Plain-language summary for bends that no order, flip, tool layout or punch can clear: this part needs a design change */
 // everything the part runs into over the stroke, for a bend with no clean setup
@@ -940,6 +1291,9 @@ function blockedNote() {
 }
 function markSteps() { document.querySelectorAll('.step').forEach(b => b.setAttribute('aria-current', +b.dataset.i === S.stepIdx ? 'true' : 'false')); }
 function selectStep(i) {
+  if (Guide.enabled && Guide.stages[Guide.index]?.i !== i) {
+    Guide.index = Math.max(0, Guide.stages.findIndex(stage => stage.i === i));
+  }
   S.stepIdx = i; S.playing = false;
   if (S.view === 'part') S.tt = i + 1; else { setHead(S.unfold ? 1 : 0); toolsKey = ''; fitBrake(S.cam); }
   applyAll(); updateBar();
@@ -1014,17 +1368,38 @@ const ptsText = p => SM.punchPoints(p).map(q => (q[0] / IN).toFixed(3) + ', ' + 
 /* ---------------- tabs & controls ---------------- */
 drawingTab = initDrawingTab({ SM, S, $, onFlip: () => { if (S.model) { setupSides(); applyAll(); } } });
 $('aFlip').onclick = () => { if (drawingTab && S.model) drawingTab.toggleFlip(); };
-function selectTab(n) { for (const t of ['Steps', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; } if (n === 'Drawing') drawingTab.show(); }
+function selectTab(n) {
+  for (const t of ['Steps', 'Drawing', 'Setup']) { $('tab' + t).setAttribute('aria-selected', t === n); $('pane' + t).hidden = t !== n; }
+  if (n === 'Drawing') drawingTab.show();
+}
+$('bGuide').onclick = openGuidedPage;
+$('toolLabels').onclick = () => {
+  toolLabelsVisible = !toolLabelsVisible;
+  $('toolLabels').setAttribute('aria-pressed', String(toolLabelsVisible));
+  scene.traverse(object => { if (object.userData.toolLabel) object.visible = toolLabelsVisible; });
+  S.dirty = true;
+};
+$('bGuideExit').onclick = closeGuidedPage;
+$('guideStepSel').onchange = () => { Guide.index = +$('guideStepSel').value; showGuideStage(); };
+addEventListener('hashchange', syncGuidedPage);
+addEventListener('keydown', event => { if (event.key === 'Escape' && Guide.enabled) { event.preventDefault(); closeGuidedPage(); } });
 ['Steps', 'Drawing', 'Setup'].forEach(n => $('tab' + n).addEventListener('click', () => selectTab(n)));
 function setUnfold(u) { S.unfold = u; S.playing = false; if (S.model) { renderSteps(); if (S.view === 'brake') setHead(u ? 1 : 0); applyAll(); updateBar(); } }
 $('bPlay').onclick = () => {
-  if (!S.model) return; const N = S.steps.length;
+  if (!S.model || (Guide.enabled && $('bGuide').disabled)) return; const N = S.steps.length;
   if (S.playing) { S.playing = false; updateBar(); return; }
+  if (Guide.enabled && Guide.motion) {
+    if (Guide.motion.stage.kind === 'complete') return;
+    if (Guide.progress >= 1) Guide.progress = 0;
+    Guide.started = performance.now() - Guide.progress * Guide.motion.duration;
+    S.playing = true; applyAll(); updateBar(); return;
+  }
   if (S.view === 'part') { if (!S.unfold && S.tt >= N - 1e-6) S.tt = 0; if (S.unfold && S.tt <= 1e-6) S.tt = N; }
   else { const h = S.h == null ? S.p : S.h; if (!S.unfold && h >= 1) setHead(0); if (S.unfold && h <= 0) setHead(1); }
   S.playing = true; updateBar();
 };
 function stepBy(d) {
+  if (Guide.enabled) { guideBy(d); return; }
   if (!S.model) return; const N = S.steps.length;
   const i = S.view === 'part' ? clamp(Math.round(S.tt) + (S.unfold ? -d : d), 0, N) : null;
   if (S.view === 'part') { S.tt = i; S.stepIdx = clamp(i - 1, 0, N - 1); S.playing = false; applyAll(); updateBar(); }
@@ -1032,11 +1407,12 @@ function stepBy(d) {
 }
 $('bPrev').onclick = () => stepBy(-1); $('bNext').onclick = () => stepBy(1);
 $('slider').addEventListener('input', e => {
-  if (!S.model) return; S.playing = false; const N = S.steps.length, v = +e.target.value / 1000;
-  if (S.view === 'part') { S.tt = S.unfold ? N - v : v; S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1); } else { setHead(S.unfold ? 1 - v : v); }
+  if (!S.model || (Guide.enabled && $('bGuide').disabled)) return; S.playing = false; const N = S.steps.length, v = +e.target.value / 1000;
+  if (Guide.enabled && Guide.motion) Guide.progress = v;
+  else if (S.view === 'part') { S.tt = S.unfold ? N - v : v; S.stepIdx = clamp(Math.ceil(S.tt - 1e-6) - 1, 0, N - 1); } else { setHead(S.unfold ? 1 - v : v); }
   applyAll(); updateBar();
 });
-addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
+addEventListener('keydown', e => { if (e.target.closest('button, input, select, textarea, [role="button"]')) return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
 
 /* file input, default part, drag and drop */
 // sample parts in samples/ for anyone without their own STEP files; the first one opens when the simulator starts
