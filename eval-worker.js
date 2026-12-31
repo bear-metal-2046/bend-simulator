@@ -2,7 +2,7 @@
 /* global importScripts, SM */
 'use strict';
 
-importScripts('./engine.js?v=19');
+importScripts('./engine.js?v=20');
 
 let cachedModel = null;
 let cachedPartKey = null;
@@ -65,6 +65,12 @@ self.onmessage = (ev) => {
       const { model, cfg } = ensureModel(msg);
       const out = SM.beamEvalSlice(model, cfg, msg.beamSlice, msg.stacks, msg.keyStacksArr, msg.fixedOrder);
       self.postMessage({ type: 'beamStepResult', id, cands: out.cands, keyStacks: out.keyStacks });
+      return;
+    }
+    if (msg.type === 'dpStep') {
+      const { model, cfg } = ensureModel(msg);
+      const out = SM.dpEvalSlice(model, cfg, msg.slice, msg.stacks, msg.keyStacksArr, msg.fixedOrder);
+      self.postMessage({ type: 'dpStepResult', id, cands: out.cands, keyStacks: out.keyStacks });
       return;
     }
     if (msg.type === 'dpRoot') {

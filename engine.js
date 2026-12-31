@@ -2407,6 +2407,69 @@ SM.beamInitStacks = function (m, cfg, giList) {
   }
   return out;
 };
+SM.dpEvalSlice = function (m, cfg, frontierSlice, stacks, keyStacksArr, fixed) {
+  const n = m.groups.length;
+  const fx = Array.isArray(fixed) && fixed.length === n && new Set(fixed).size === n && fixed.every(x => Number.isInteger(x) && x >= 0 && x < n) ? fixed : null;
+  const allowed = (S, gi) => !fx || fx[popc(S)] === gi;
+  const formedOf = S => { const f = new Set(); m.groups.forEach(g => { if (S & (1 << g.id)) f.add(g.id); }); return f; };
+  const evalMemo = new Map(), eMemo = new Map(), fMemo = new Map();
+  const keyStacks = new Map(keyStacksArr || []);
+  const skey = st => st.parts.join('+');
+  const ev = (S, gi) => { const k = S + ':' + gi; if (!evalMemo.has(k)) evalMemo.set(k, SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S))); return evalMemo.get(k); };
+  const reuse = (S, gi, st) => {
+    const k = S + ':' + gi + ':' + skey(st); if (eMemo.has(k)) return eMemo.get(k);
+    const e0 = ev(S, gi), out = [];
+    if (e0.span && st.length + SM.shortMax(cfg) + 0.01 >= e0.span && !(e0.stack && !e0.stack.split && skey(e0.stack) === skey(st))) {
+      const e = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { stack: st });
+      if (e.ok) out.push(e);
+      else {
+        const base = e0.ok && e0.stack && !e0.stack.split ? e0.stack : null;
+        if (base && st.length > base.length) {
+          const e2 = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { dieStack: st, base }); if (e2.ok && e2.dieStack) out.push(e2);
+          const e3 = SM.evaluateBend(m, cfg, m.groups[gi], formedOf(S), { punchStack: st, base }); if (e3.ok && e3.punchWide) out.push(e3);
+        }
+        e0.reuseFail = e0.reuseFail || {}; const rs = [].concat(...(e.options || []).map(o => o.reasons || []));
+        e0.reuseFail[skey(st)] = rs.find(r => /beside this bend/.test(r)) || (e.best && e.best.reasons && e.best.reasons[0]) || 'collision';
+      }
+    }
+    out.forEach(e => { e.key = SM.setupKey(e); keyStacks.set(e.key, [e.stack, e.dieStack || e.stack]); if (e0.reuseFail) e.reuseFail = e0.reuseFail; });
+    eMemo.set(k, out); return out;
+  };
+  const options = (S, gi, key) => {
+    const k = S + ':' + gi + '|' + key; if (fMemo.has(k)) return fMemo.get(k);
+    const e0 = ev(S, gi); e0.key = SM.setupKey(e0); keyStacks.set(e0.key, [e0.stack, e0.dieStack || e0.stack]);
+    const list = [e0], cand = key == null || key.includes('split:') ? stacks : (keyStacks.get(key) || []).filter(st => st && !st.split);
+    const seen = new Set(); cand.forEach(st => { if (seen.has(skey(st))) return; seen.add(skey(st)); reuse(S, gi, st).forEach(e => list.push(e)); });
+    fMemo.set(k, list); return list;
+  };
+  const penOf = (e, S, gi) => 0.05 * popc(S) * m.groups[gi].theta / (Math.PI / 2) + (e.ok ? (e.best.soft.length ? 4 : 0) + (e.best.angledContact ? 8 : 0) + (e.best.curvedContact ? 8 : 0) + (e.best.foldedContact ? 0.75 : 0) + (e.best.punch.penalty || 0) + (e.best.layoutPen || 0) : 1000 + e.best.reasons.length * 100);
+  const trans = (a, b) => { if (a < 0) return 0; const A = m.groups[a], B = m.groups[b]; let c = 0; if (A.dir !== B.dir) c += 3; if (Math.abs(dot(A.axis, B.axis)) < 0.999) c += 1; return c; };
+  const pieces = half => { const t = half.slice(half.indexOf(':') + 1); if (!t) return 1; if (t.startsWith('split:')) { try { return [].concat(...JSON.parse(t.slice(6))).length; } catch (e) { return 2; } } return t.split('+').length; };
+  const toolC = (k0, k1) => { const b = k1.split('||'); if (k0 == null) return SM.TOOL_PIECE_COST * (pieces(b[0]) + pieces(b[1])); if (k0 === k1) return 0; const a = k0.split('||');
+    return (a[0] !== b[0] ? SM.TOOL_CHANGE_COST + SM.TOOL_PIECE_COST * pieces(b[0]) : 0) + (a[1] !== b[1] ? SM.TOOL_CHANGE_COST + SM.TOOL_PIECE_COST * pieces(b[1]) : 0); };
+  const lexLess = (a, b) => {
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i++) { if (a[i] !== b[i]) return a[i] < b[i]; }
+    return a.length < b.length;
+  };
+  const nxt = new Map();
+  for (const b of frontierSlice) {
+    const gis = b.giList || null;
+    for (let idx = 0, lim = gis ? gis.length : n; idx < lim; idx++) {
+      const gi = gis ? gis[idx] : idx;
+      if (b.S & (1 << gi) || !allowed(b.S, gi)) continue;
+      const candOrder = Array.isArray(b.order) ? b.order.concat(gi) : null;
+      options(b.S, gi, b.key).forEach(e => {
+        const c = b.cost + trans(b.last, gi) + toolC(b.key, e.key) + penOf(e, b.S, gi) + 0.001 * gi, S2 = b.S | (1 << gi), k = S2 * 64 + gi + '|' + e.key;
+        const cur = nxt.get(k);
+        if (!cur || c < cur.cost - 1e-9 || (candOrder && cur.order && Math.abs(c - cur.cost) <= 1e-9 && lexLess(candOrder, cur.order))) {
+          nxt.set(k, { S: S2, last: gi, key: e.key, cost: c, bIdx: b.bIdx, gi, ev: e, order: candOrder });
+        }
+      });
+    }
+  }
+  return { cands: [...nxt.values()], keyStacks: [...keyStacks.entries()] };
+};
 SM.beamEvalSlice = function (m, cfg, beamSlice, stacks, keyStacksArr, fixed) {
   const n = m.groups.length;
   const fx = Array.isArray(fixed) && fixed.length === n && new Set(fixed).size === n && fixed.every(x => Number.isInteger(x) && x >= 0 && x < n) ? fixed : null;

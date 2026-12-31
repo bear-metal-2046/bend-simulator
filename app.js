@@ -151,14 +151,14 @@ new MutationObserver(() => { readTheme(); S.dirty = true; }).observe(document.do
 /* ---------------- STEP loading & background planner worker ---------------- */
 const EvalPool = (() => {
   let pool = null, seq = 0, failed = false;
-  const maxW = () => Math.min(4, Math.max(2, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2));
+  const maxW = () => Math.min(8, Math.max(2, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2));
   function ensure() {
     if (failed || typeof Worker === 'undefined') return null;
     if (pool) return pool;
     try {
       const nW = maxW();
       pool = Array.from({ length: nW }, () => {
-        const w = new Worker('./eval-worker.js?v=19');
+        const w = new Worker('./eval-worker.js?v=20');
         const pending = new Map();
         w.onmessage = (ev) => {
           const msg = ev.data || {}, j = pending.get(msg.id);
@@ -194,13 +194,13 @@ const EvalPool = (() => {
     await Promise.all(p.map(slot => rpc(slot, { type: 'setModel', mesh, name, partKey, cfg })));
     return p;
   }
-  async function runParallelBeam(mesh, name, partKey, cfg, fixedOrder, onProgress) {
+  async function runParallelBeam(mesh, name, partKey, cfg, fixedOrder, onProgress, nGroups) {
     const p = await setModelAll(mesh, name, partKey, cfg);
     const W = p.length;
-    const n = SM.analyze(mesh, cfg).groups.length;
+    const n = Number.isInteger(nGroups) && nGroups > 0 ? nGroups : (() => { const mTmp = SM.analyze(mesh, cfg); SM.buildKinematics(mTmp, SM.matchMaterial(cfg, mTmp.t, mTmp).k); return mTmp.groups.length; })();
     const giBuckets = Array.from({ length: W }, () => []);
     for (let gi = 0; gi < n; gi++) giBuckets[gi % W].push(gi);
-    const initRes = await Promise.all(giBuckets.map((giList, wi) => giList.length ? rpc(p[wi], { type: 'beamInit', giList, cfg, name, partKey, mesh }) : { stacks: [] }));
+    const initRes = await Promise.all(giBuckets.map((giList, wi) => giList.length ? rpc(p[wi], { type: 'beamInit', giList, cfg, name, partKey }) : { stacks: [] }));
     const stackSeen = new Set(), stacks = [];
     for (const r of initRes) for (const st of (r.stacks || [])) {
       const k = st.parts.join('+');
@@ -218,7 +218,7 @@ const EvalPool = (() => {
       }
       const activeKeys = [...new Set(beam.map(b => b.key).filter(Boolean))];
       const keyArr = activeKeys.filter(k => keyStacks.has(k)).map(k => [k, keyStacks.get(k)]);
-      const stepRes = await Promise.all(slices.map((sl, wi) => sl.length ? rpc(p[wi], { type: 'beamStep', beamSlice: sl, stacks, keyStacksArr: keyArr, fixedOrder, cfg, name, partKey, mesh }) : { cands: [], keyStacks: [] }));
+      const stepRes = await Promise.all(slices.map((sl, wi) => sl.length ? rpc(p[wi], { type: 'beamStep', beamSlice: sl, stacks, keyStacksArr: keyArr, fixedOrder, cfg, name, partKey }) : { cands: [], keyStacks: [] }));
       for (const r of stepRes) for (const [k, v] of (r.keyStacks || [])) keyStacks.set(k, v);
       const nxt = new Map();
       for (const r of stepRes) for (const c of (r.cands || [])) {
@@ -231,7 +231,7 @@ const EvalPool = (() => {
       if (onProgress) onProgress(Math.round(45 + ((step + 1) / n) * 50), `Planning bend sequence (${Math.round(((step + 1) / n) * 100)}%)…`);
     }
     const win = beam[0];
-    const fin = await rpc(p[0], { type: 'finishBeam', order: win.order, evs: win.evs, cost: win.cost, cfg, name, partKey, mesh });
+    const fin = await rpc(p[0], { type: 'finishBeam', order: win.order, evs: win.evs, cost: win.cost, cfg, name, partKey });
     return fin.plan;
   }
   async function runExtrasParallel(plan, extras, mesh, name, partKey, cfg) {
@@ -243,13 +243,13 @@ const EvalPool = (() => {
       for (const id of extras.gooseTry) {
         const slot = p[wi++ % p.length];
         const c2 = Object.assign({}, cfg, { forcePunch: id });
-        jobs.push(rpc(slot, { type: 'planSeq0', cfg: c2, unifiedPunch: id, fixedOrder: extras.fixedOrder, name, partKey, mesh }));
+        jobs.push(rpc(slot, { type: 'planSeq0', cfg: c2, unifiedPunch: id, fixedOrder: extras.fixedOrder, name, partKey }));
       }
     }
     if (extras.needPlanned) {
       const slot = p[wi++ % p.length];
       const c2 = Object.assign({}, cfg, { usePlanned: true });
-      jobs.push(rpc(slot, { type: 'planSeq0', cfg: c2, fixedOrder: extras.fixedOrder, name, partKey, mesh }));
+      jobs.push(rpc(slot, { type: 'planSeq0', cfg: c2, fixedOrder: extras.fixedOrder, name, partKey }));
     }
     const res = await Promise.all(jobs);
     let outPlan = plan;
@@ -273,27 +273,76 @@ const EvalPool = (() => {
   async function runParallelDP(mesh, name, partKey, cfg, n, onProgress) {
     const p = await setModelAll(mesh, name, partKey, cfg);
     const W = p.length;
-    let done = 0;
-    const jobs = Array.from({ length: n }, (_, rootGi) =>
-      rpc(p[rootGi % W], { type: 'dpRoot', rootGi, cfg, name, partKey, mesh }).then(r => {
-        done++;
-        if (onProgress) onProgress(Math.round(45 + (done / n) * 50), `Planning bend sequence (${Math.round((done / n) * 100)}%)…`);
-        return r;
-      })
-    );
-    const results = await Promise.all(jobs);
-    let win = null;
-    for (const r of results) {
-      if (!win || r.cost < win.cost - 1e-9) win = r;
+    const giBuckets = Array.from({ length: W }, () => []);
+    for (let gi = 0; gi < n; gi++) giBuckets[gi % W].push(gi);
+    const initRes = await Promise.all(giBuckets.map((giList, wi) => giList.length ? rpc(p[wi], { type: 'beamInit', giList, cfg, name, partKey }) : { stacks: [] }));
+    const stackSeen = new Set(), stacks = [];
+    for (const r of initRes) for (const st of (r.stacks || [])) {
+      const k = st.parts.join('+');
+      if (!stackSeen.has(k)) { stackSeen.add(k); stacks.push(st); }
     }
-    const fin = await rpc(p[0], { type: 'finishBeam', order: win.order, evs: win.evs, cost: win.cost, approximate: false, cfg, name, partKey, mesh });
+    stacks.sort((a, b) => a.length - b.length);
+    const keyStacks = new Map();
+    const lexLess = (a, b) => {
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i++) { if (a[i] !== b[i]) return a[i] < b[i]; }
+      return a.length < b.length;
+    };
+    let frontier = [{ S: 0, last: -1, key: null, cost: 0, order: [], evs: [] }];
+    for (let step = 0; step < n; step++) {
+      const slices = Array.from({ length: W }, () => []);
+      if (frontier.length === 1 && n >= 2) {
+        for (let wi = 0; wi < W; wi++) if (giBuckets[wi].length) slices[wi].push({ S: frontier[0].S, last: frontier[0].last, key: frontier[0].key, cost: frontier[0].cost, bIdx: 0, giList: giBuckets[wi], order: frontier[0].order });
+      } else {
+        frontier.forEach((b, bIdx) => { slices[bIdx % W].push({ S: b.S, last: b.last, key: b.key, cost: b.cost, bIdx, order: b.order }); });
+      }
+      const activeKeys = [...new Set(frontier.map(b => b.key).filter(Boolean))];
+      const keyArr = activeKeys.filter(k => keyStacks.has(k)).map(k => [k, keyStacks.get(k)]);
+      const stepRes = await Promise.all(slices.map((sl, wi) => sl.length ? rpc(p[wi], { type: 'dpStep', slice: sl, stacks, keyStacksArr: keyArr, fixedOrder: null, cfg, name, partKey }) : { cands: [], keyStacks: [] }));
+      for (const r of stepRes) for (const [k, v] of (r.keyStacks || [])) keyStacks.set(k, v);
+      const nxt = new Map();
+      for (const r of stepRes) for (const c of (r.cands || [])) {
+        const prev = frontier[c.bIdx], k = c.S * 64 + c.last + '|' + c.key;
+        const candOrder = prev.order.concat(c.gi);
+        const cur = nxt.get(k);
+        if (!cur || c.cost < cur.cost - 1e-9 || (Math.abs(c.cost - cur.cost) <= 1e-9 && lexLess(candOrder, cur.order))) {
+          nxt.set(k, { S: c.S, last: c.last, key: c.key, cost: c.cost, order: candOrder, evs: prev.evs.concat([c.ev]) });
+        }
+      }
+      frontier = [...nxt.values()];
+      if (onProgress) onProgress(Math.round(45 + ((step + 1) / n) * 50), `Planning bend sequence (${Math.round(((step + 1) / n) * 100)}%)…`);
+    }
+    let win = null;
+    for (const f of frontier) {
+      if (!win || f.cost < win.cost - 1e-9 || (Math.abs(f.cost - win.cost) <= 1e-9 && lexLess(f.order, win.order))) win = f;
+    }
+    const fin = await rpc(p[0], { type: 'finishBeam', order: win.order, evs: win.evs, cost: win.cost, approximate: false, cfg, name, partKey });
     return fin.plan;
+  }
+  async function planSinglePart(mesh, name, partKey, cfg, fixedOrder, heavy) {
+    const p = ensure(); if (!p) throw new Error('EvalPool unavailable');
+    let slot = p[0];
+    for (const s of p) if (s.pending.size < slot.pending.size) slot = s;
+    await rpc(slot, { type: 'setModel', mesh, name, partKey, cfg });
+    const r = await rpc(slot, { type: 'planSeq0', cfg, fixedOrder: fixedOrder || null, name, partKey });
+    let plan = r.plan;
+    const used = [...new Set((plan.steps || []).map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
+    const gooseTry = (!cfg.forcePunch && plan.feasible && heavy && used.length >= 2)
+      ? used.filter(pid => { const q = cfg.punches.find(x => x.id === pid); return q && q.throat; })
+      : [];
+    const needPlanned = !plan.feasible && !cfg.usePlanned && cfg.plannedSegments && cfg.plannedSegments.length > 0;
+    if (gooseTry.length || needPlanned) {
+      plan = await runExtrasParallel(plan, { gooseTry, needPlanned, fixedOrder }, mesh, name, partKey, cfg);
+    }
+    return plan;
   }
   return {
     canUse() { return !failed && typeof Worker !== 'undefined'; },
+    workerCount() { return pool ? pool.length : maxW(); },
     runParallelBeam,
     runParallelDP,
     runExtrasParallel,
+    planSinglePart,
   };
 })();
 
@@ -302,7 +351,7 @@ const SimWorker = (() => {
   const pending = new Map();
   function ensure() {
     if (w) return w;
-    w = new Worker('./worker.js?v=19');
+    w = new Worker('./worker.js?v=21');
     w.onmessage = (ev) => {
       const msg = ev.data || {};
       const job = pending.get(msg.id);
@@ -336,6 +385,7 @@ const SimWorker = (() => {
   return {
     available: typeof Worker !== 'undefined',
     init() { return call({ type: 'init' }); },
+    parseOnly(payload, transfer, onProgress) { return call(Object.assign({ type: 'parseOnly' }, payload), transfer, onProgress); },
     async openStep(payload, transfer, onProgress) {
       const usePar = EvalPool.canUse();
       const res = await call(Object.assign({ type: 'openStep', allowParallel: usePar }, payload), transfer, onProgress);
@@ -344,10 +394,9 @@ const SimWorker = (() => {
         if (onProgress) onProgress(45, isDp ? 'Planning bend order across parallel workers…' : 'Planning bends across parallel workers…');
         let plan = isDp
           ? await EvalPool.runParallelDP(res.mesh, payload.name, payload.partKey, payload.cfg, res.nGroups, onProgress)
-          : await EvalPool.runParallelBeam(res.mesh, payload.name, payload.partKey, payload.cfg, res.fixedOrder, onProgress);
+          : await EvalPool.runParallelBeam(res.mesh, payload.name, payload.partKey, payload.cfg, res.fixedOrder, onProgress, res.nGroups);
         const used = [...new Set((plan.steps || []).map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
-        const mInfo = SM.analyze(res.mesh, payload.cfg);
-        const heavy = (mInfo.groups || []).some(g => (g.r || 0) >= 2.5) || SM.isFieldRadius(mInfo);
+        const heavy = res.heavy != null ? !!res.heavy : (() => { const mInfo = SM.analyze(res.mesh, payload.cfg); return (mInfo.groups || []).some(g => (g.r || 0) >= 2.5) || SM.isFieldRadius(mInfo); })();
         const gooseTry = (!payload.cfg.forcePunch && plan.feasible && heavy && used.length >= 2)
           ? used.filter(pid => { const p = payload.cfg.punches.find(q => q.id === pid); return p && p.throat; })
           : [];
@@ -367,7 +416,7 @@ const SimWorker = (() => {
         ? (orderRec.own.off ? { order: null, src: null } : { order: orderRec.own.order, src: 'yours' })
         : (orderRec && orderRec.proven && orderRec.proven.n === nGroups ? { order: orderRec.proven.order, src: 'proven' } : { order: null, src: null });
       let plan = nGroups > 7
-        ? await EvalPool.runParallelBeam(mesh, name, partKey, cfg, so.order, onProgress)
+        ? await EvalPool.runParallelBeam(mesh, name, partKey, cfg, so.order, onProgress, nGroups)
         : await EvalPool.runParallelDP(mesh, name, partKey, cfg, nGroups, onProgress);
       const needPlanned = !plan.feasible && !cfg.usePlanned && cfg.plannedSegments && cfg.plannedSegments.length > 0;
       if (needPlanned) plan = await EvalPool.runExtrasParallel(plan, { gooseTry: [], needPlanned: true, fixedOrder: so.order }, mesh, name, partKey, cfg);
@@ -417,22 +466,101 @@ function savedOrderRec(name) {
   const pk = partKey(name);
   return { own: readOrders()[pk] || null, proven: PROVEN_ORDERS[pk] || null };
 }
+/* Persistent IndexedDB plan cache keyed by STEP content hash + active config + version */
+const PlanCache = (() => {
+  const MAX = 40;
+  let dbP = null;
+  function open() {
+    if (dbP) return dbP;
+    dbP = new Promise(res => {
+      try {
+        const rq = indexedDB.open('bendTrainerPlanCache', 1);
+        rq.onupgradeneeded = () => rq.result.createObjectStore('plans', { keyPath: 'key' });
+        rq.onsuccess = () => res(rq.result);
+        rq.onerror = () => res(null);
+        rq.onblocked = () => res(null);
+      } catch (e) { res(null); }
+    });
+    return dbP;
+  }
+  async function hashBytes(u8) {
+    try {
+      if (typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest) {
+        const digest = await crypto.subtle.digest('SHA-256', u8);
+        return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+    } catch (e) {}
+    let h = 0x811c9dc5;
+    for (let i = 0; i < u8.length; i++) { h ^= u8[i]; h = Math.imul(h, 0x01000193) >>> 0; }
+    return 'fnv_' + u8.length + '_' + h.toString(16).padStart(8, '0');
+  }
+  function cfgSig(cfg, orderRec, pk) {
+    try {
+      return JSON.stringify({
+        pk, orderRec,
+        m: cfg.materials, mach: cfg.machine, uts: cfg.uts,
+        d: cfg.dies, p: cfg.punches, seg: cfg.segments,
+        pseg: cfg.plannedSegments, up: !!cfg.usePlanned,
+        fp: cfg.forcePunch || null, fd: cfg.forceDie || null,
+        sg: cfg.stackGapMax, ss: cfg.stackShortMax, gr: cfg.gooseRelief || null,
+        ov: cfg.stepOverrides || null,
+      });
+    } catch (e) { return String(Math.random()); }
+  }
+  async function makeKey(u8, cfg, orderRec, pk) {
+    return (await hashBytes(u8)) + '|' + cfgSig(cfg, orderRec, pk) + '|v20';
+  }
+  async function get(key) {
+    const db = await open(); if (!db) return null;
+    return new Promise(res => {
+      try {
+        const rq = db.transaction('plans').objectStore('plans').get(key);
+        rq.onsuccess = () => res(rq.result || null);
+        rq.onerror = () => res(null);
+      } catch (e) { res(null); }
+    });
+  }
+  async function put(key, mesh, plan) {
+    const db = await open(); if (!db) return;
+    try {
+      const tx = db.transaction('plans', 'readwrite');
+      const st = tx.objectStore('plans');
+      st.put({ key, mesh, plan, t: Date.now() });
+      const rq = st.getAll();
+      rq.onsuccess = () => {
+        const rows = (rq.result || []).sort((a, b) => (b.t || 0) - (a.t || 0));
+        for (let i = MAX; i < rows.length; i++) st.delete(rows[i].key);
+      };
+    } catch (e) {}
+  }
+  return { makeKey, get, put };
+})();
+
 async function openBuffer(u8, name, remember, opts = {}) {
   const mySeq = ++openSeq;
   try {
     S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
+    const pk = partKey(name);
+    const ordRec = savedOrderRec(name);
     const cfgSend = Object.assign({}, S.cfg, { stepOverrides: readPartOverrides(name) });
+    const cacheKey = await PlanCache.makeKey(u8, cfgSend, ordRec, pk);
+    if (mySeq !== openSeq) return;
+    const hit = await PlanCache.get(cacheKey);
+    if (mySeq !== openSeq) return;
     let mesh, plan;
-    if (S.occt && S.occt.worker) {
+    if (hit && hit.mesh && hit.plan) {
+      mesh = hit.mesh; plan = clonePlan(hit.plan);
+    } else if (S.occt && S.occt.worker) {
       setStatus('Loading ' + name + '\u2026', 5);
       const bufCopy = u8.slice().buffer;
       const res = await SimWorker.openStep(
-        { buffer: bufCopy, name, partKey: partKey(name), cfg: cfgSend, savedOrderRec: savedOrderRec(name) },
+        { buffer: bufCopy, name, partKey: pk, cfg: cfgSend, savedOrderRec: ordRec },
         [bufCopy],
         (pct, text) => { if (mySeq === openSeq) setStatus(text || ('Planning ' + name + '\u2026'), pct); }
       );
       if (mySeq !== openSeq) return;
       mesh = res.mesh; plan = res.plan;
+      PlanCache.put(cacheKey, mesh, plan);
     } else {
       setStatus('Reading ' + name + ' and planning bends\u2026', null);
       await new Promise(r => setTimeout(r, 30));
@@ -497,6 +625,10 @@ function loadMesh(mesh, name, precomputedPlan, opts = {}) {
   if (!model.ok) { if (!opts.silent) showError(model.error); return false; }
   S.name = name; S.model = model; S.mesh0 = mesh;
   if (opts.activeBatchId !== undefined) S.activeBatchId = opts.activeBatchId;
+  else {
+    const existing = S.batch.find(p => p.name === name);
+    S.activeBatchId = existing ? existing.id : null;
+  }
   {
     const nm = String(name || '').replace(/\.(stp|step)$/i, '');
     $('ptagName').textContent = nm;
@@ -593,7 +725,7 @@ function applyPlanResult(planData, fresh) {
   renderSteps(); renderTimeline(); renderBends(); renderSetup(); applyAll(); updateBar();
   if (S.activeBatchId) {
     const it = S.batch.find(p => p.id === S.activeBatchId);
-    if (it) syncBatchItem(it, it.u8, S.mesh0, S.model, S.plan, it.thumbUrl);
+    if (it && it.name === S.name) syncBatchItem(it, it.u8, S.mesh0, S.model, S.plan, it.thumbUrl);
     if (homeView) homeView.render();
   }
   if (drawingTab) drawingTab.invalidate();
@@ -617,6 +749,18 @@ function recomputeSync(fresh) {
     } catch (e) {}
   }
   applyPlanResult(Object.assign({}, plan, { orderSrc: so.src, plannedFix, plannedLens }), fresh);
+}
+function recomputeGaugeOnly(gid) {
+  if (!S.model || !S.plan || !S.plan.steps) return false;
+  const st = S.plan.steps.find(q => q.group === gid);
+  if (!st || !st.eval || !st.eval.ok) return false;
+  if (st.formedBefore && !(st.formedBefore instanceof Set)) st.formedBefore = new Set(st.formedBefore);
+  const cfgRun = cfgWithOverrides(S.cfg);
+  const r = SM.gaugeSelect(S.model, cfgRun, st);
+  st.eval = r.eval;
+  st.gauge = r.gauge;
+  applyPlanResult(S.plan, false);
+  return true;
 }
 async function recompute(fresh) {
   if (!S.model) return;
@@ -745,6 +889,17 @@ function markOtherBatchStale() {
   }
   if (changed && homeView) homeView.render();
 }
+function finishBatchItem(it, mesh, plan, cfgSend) {
+  const model = SM.analyze(mesh, cfgSend);
+  if (!model.ok) throw new Error(model.error || 'Could not unfold STEP');
+  model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(it.name || '').trim());
+  SM.buildKinematics(model, SM.matchMaterial(cfgSend, model.t, model).k);
+  const thumbUrl = renderIsoThumb(THREE, mesh, model) || '';
+  syncBatchItem(it, it.u8, mesh, model, plan, thumbUrl);
+  if (S.batch.includes(it) && S.activeBatchId === it.id && !(homeView && homeView.isOpen())) {
+    loadMesh(mesh, it.name, clonePlan(plan), { activeBatchId: it.id });
+  }
+}
 async function processOneBatchItem(it) {
   it.status = 'processing';
   it.progress = 5;
@@ -752,16 +907,22 @@ async function processOneBatchItem(it) {
   if (homeView) homeView.updateProgress(it);
   try {
     S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
+    const pk = partKey(it.name), ordRec = savedOrderRec(it.name);
     const cfgSend = Object.assign({}, S.cfg, { stepOverrides: readPartOverrides(it.name) });
+    const cacheKey = await PlanCache.makeKey(it.u8, cfgSend, ordRec, pk);
+    const hit = await PlanCache.get(cacheKey);
     let mesh, plan;
-    if (S.occt && S.occt.worker) {
+    if (hit && hit.mesh && hit.plan) {
+      mesh = hit.mesh; plan = clonePlan(hit.plan);
+    } else if (S.occt && S.occt.worker) {
       const bufCopy = it.u8.slice().buffer;
       const res = await SimWorker.openStep(
-        { buffer: bufCopy, name: it.name, partKey: partKey(it.name), cfg: cfgSend, savedOrderRec: savedOrderRec(it.name) },
+        { buffer: bufCopy, name: it.name, partKey: pk, cfg: cfgSend, savedOrderRec: ordRec },
         [bufCopy],
         (pct, text) => { it.progress = pct || 10; it.progressText = text || 'Planning\u2026'; if (homeView) homeView.updateProgress(it); }
       );
       mesh = res.mesh; plan = res.plan;
+      PlanCache.put(cacheKey, mesh, plan);
     } else {
       mesh = await parseStep(it.u8);
       const m = SM.analyze(mesh, cfgSend);
@@ -772,15 +933,7 @@ async function processOneBatchItem(it) {
       plan = SM.planSequence(m, cfgSend, null, so.order);
       plan.orderSrc = so.src;
     }
-    const model = SM.analyze(mesh, cfgSend);
-    if (!model.ok) throw new Error(model.error || 'Could not unfold STEP');
-    model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(it.name || '').trim());
-    SM.buildKinematics(model, SM.matchMaterial(cfgSend, model.t, model).k);
-    const thumbUrl = renderIsoThumb(THREE, mesh, model) || '';
-    syncBatchItem(it, it.u8, mesh, model, plan, thumbUrl);
-    if (S.batch.includes(it) && S.activeBatchId === it.id && !(homeView && homeView.isOpen())) {
-      loadMesh(mesh, it.name, clonePlan(plan), { activeBatchId: it.id });
-    }
+    finishBatchItem(it, mesh, plan, cfgSend);
   } catch (err) {
     it.status = 'error';
     it.error = err && err.message ? err.message : String(err);
@@ -790,6 +943,88 @@ async function processBatchQueue() {
   if (batchRunning) return;
   batchRunning = true;
   try {
+    if (S.occt && S.occt.worker && EvalPool.canUse()) {
+      const maxPar = Math.max(2, EvalPool.workerCount());
+      const inFlight = new Set();
+      while (true) {
+        const it = S.batch.find(p => p.status === 'queued');
+        if (!it) break;
+        S.cfg.punches.forEach(p => { p.reliefBack = S.cfg.gooseRelief === 'back'; });
+        const pk = partKey(it.name), ordRec = savedOrderRec(it.name);
+        const cfgSend = Object.assign({}, S.cfg, { stepOverrides: readPartOverrides(it.name) });
+        it.status = 'processing';
+        it.progress = 5;
+        it.progressText = 'Parsing STEP\u2026';
+        if (homeView) homeView.updateProgress(it);
+        const cacheKey = await PlanCache.makeKey(it.u8, cfgSend, ordRec, pk);
+        const hit = await PlanCache.get(cacheKey);
+        if (hit && hit.mesh && hit.plan) {
+          try { finishBatchItem(it, hit.mesh, clonePlan(hit.plan), cfgSend); }
+          catch (err) { it.status = 'error'; it.error = err && err.message ? err.message : String(err); }
+          if (homeView) homeView.render();
+          continue;
+        }
+        let parsed;
+        try {
+          const bufCopy = it.u8.slice().buffer;
+          parsed = await SimWorker.parseOnly(
+            { buffer: bufCopy, name: it.name, partKey: pk, cfg: cfgSend, savedOrderRec: ordRec },
+            [bufCopy],
+            (pct, text) => { it.progress = pct || 10; it.progressText = text || 'Parsing\u2026'; if (homeView) homeView.updateProgress(it); }
+          );
+        } catch (err) {
+          it.status = 'error';
+          it.error = err && err.message ? err.message : String(err);
+          if (homeView) homeView.render();
+          continue;
+        }
+        if (parsed.nGroups >= 6 && !parsed.fixedOrder) {
+          if (inFlight.size) await Promise.all([...inFlight]);
+          it.progress = 45;
+          it.progressText = 'Planning across parallel workers\u2026';
+          if (homeView) homeView.updateProgress(it);
+          try {
+            let plan = parsed.nGroups > 7
+              ? await EvalPool.runParallelBeam(parsed.mesh, it.name, pk, cfgSend, parsed.fixedOrder, (pct, text) => { it.progress = pct; it.progressText = text; if (homeView) homeView.updateProgress(it); }, parsed.nGroups)
+              : await EvalPool.runParallelDP(parsed.mesh, it.name, pk, cfgSend, parsed.nGroups, (pct, text) => { it.progress = pct; it.progressText = text; if (homeView) homeView.updateProgress(it); });
+            const used = [...new Set((plan.steps || []).map(st => st.eval && st.eval.best && st.eval.best.punch && st.eval.best.punch.id))].filter(Boolean);
+            const gooseTry = (!cfgSend.forcePunch && plan.feasible && parsed.heavy && used.length >= 2)
+              ? used.filter(pid => { const q = cfgSend.punches.find(x => x.id === pid); return q && q.throat; })
+              : [];
+            const needPlanned = !plan.feasible && !cfgSend.usePlanned && cfgSend.plannedSegments && cfgSend.plannedSegments.length > 0;
+            if (gooseTry.length || needPlanned) plan = await EvalPool.runExtrasParallel(plan, { gooseTry, needPlanned, fixedOrder: parsed.fixedOrder }, parsed.mesh, it.name, pk, cfgSend);
+            plan.orderSrc = parsed.orderSrc || null;
+            PlanCache.put(cacheKey, parsed.mesh, plan);
+            finishBatchItem(it, parsed.mesh, plan, cfgSend);
+          } catch (err) {
+            it.status = 'error';
+            it.error = err && err.message ? err.message : String(err);
+          }
+          if (homeView) homeView.render();
+          continue;
+        }
+        it.progress = 45;
+        it.progressText = 'Planning bends\u2026';
+        if (homeView) homeView.updateProgress(it);
+        const task = (async () => {
+          try {
+            const plan = await EvalPool.planSinglePart(parsed.mesh, it.name, pk, cfgSend, parsed.fixedOrder, parsed.heavy);
+            plan.orderSrc = parsed.orderSrc || null;
+            PlanCache.put(cacheKey, parsed.mesh, plan);
+            finishBatchItem(it, parsed.mesh, plan, cfgSend);
+          } catch (err) {
+            it.status = 'error';
+            it.error = err && err.message ? err.message : String(err);
+          }
+          if (homeView) homeView.render();
+        })();
+        inFlight.add(task);
+        task.finally(() => inFlight.delete(task));
+        if (inFlight.size >= maxPar) await Promise.race([...inFlight]);
+      }
+      if (inFlight.size) await Promise.all([...inFlight]);
+      return;
+    }
     while (true) {
       const it = S.batch.find(p => p.status === 'queued');
       if (!it) break;
@@ -1540,8 +1775,11 @@ function stepHTML(st, label) {
     <div class="step-ovr-row"><label>Finger slide</label><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="-6.35" title="Slide fingers -0.25 in">\u22120.25"</button><span class="step-ovr-val">${ovOff ? ((ovOff > 0 ? '+' : '') + (ovOff / IN).toFixed(2) + '"') : '0.00"'}</span><button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="6.35" title="Slide fingers +0.25 in">+0.25"</button>${ovOff ? `<button type="button" class="mini-btn ov-slide" data-gid="${st.gid}" data-d="0">Reset</button>` : ''}</div>
   </div>` : '';
   const ed = S.edgeDist && S.edgeDist[st.gid] != null ? S.edgeDist[st.gid] : (ev.ok ? b.R : null);
+  const matStep = SM.matchMaterial(S.cfg, S.model.t, S.model);
+  const sb = matStep && matStep.springback > 0 ? matStep.springback : 0;
+  const overbendTxt = (!S.unfold && sb > 0) ? ` <small class="sb-tag">overbend ~${(mang(st.angle) - sb).toFixed(0)}°</small>` : '';
   return `<div class="step" data-i="${st.i}" role="button" tabindex="0" aria-current="false">
-    <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0</span><span class="sub">${ev.length ? inch(ev.length, 2) + ' long' : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
+    <div class="sh"><span class="num">${label}</span><span class="st">${S.unfold ? 'Undo' : 'Bend'} ${st.gid + 1} \u00b7 ${mang(st.angle).toFixed(0)}\u00b0${overbendTxt}</span><span class="sub">${ev.length ? inch(ev.length, 2) + ' long' : ''}</span>${S.unfold ? '' : `<span class="mvs"><span class="mv" role="button" tabindex="0" data-mv="-1" data-i="${st.i}" title="Do this bend earlier" aria-label="Move earlier"${st.i === 0 ? ' aria-disabled="true"' : ''}>\u25b2</span><span class="mv" role="button" tabindex="0" data-mv="1" data-i="${st.i}" title="Do this bend later" aria-label="Move later"${st.i === S.steps.length - 1 ? ' aria-disabled="true"' : ''}>\u25bc</span></span>`}</div>
     <div class="step-metrics">
       <div class="step-metric"><b>Edge to bend line</b><span>${ed ? inch(ed, 3) : '\u2014'}</span></div>
       <div class="step-metric"><b>Back gauge</b><span>X ${inch(gaugeRead(b) + off)} \u00b7 R ${inch(gaugeHeight(b))}</span></div>
@@ -1558,10 +1796,11 @@ function printSetupSheet() {
   if (!sheet || !m || !S.steps || !S.steps.length) return;
   const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
   const mat = SM.matchMaterial(S.cfg, m.t, m);
+  const rOff = S.cfg.machine.rOffset || 0;
   const peakT = S.steps.reduce((a, s) => Math.max(a, (s.ev && s.ev.tons) || 0), 0);
   const rows = S.steps.map((st, idx) => {
     const ev = st.ev || {}, b = ev.best || {};
-    const off = Number(b.fingerOffset || 0);
+    const fOff = Number(b.fingerOffset || 0);
     const ed = S.edgeDist && S.edgeDist[st.gid] != null ? S.edgeDist[st.gid] : (ev.ok ? b.R : null);
     const flags = [];
     if (!ev.ok) flags.push('BLOCKED: ' + ((b.reasons && b.reasons[0]) || 'collision'));
@@ -1573,6 +1812,7 @@ function printSetupSheet() {
     if (!ev.dieStack && Math.abs(dieOffMm) > 0.5) flags.push(`Die ${(Math.abs(dieOffMm) / IN).toFixed(2)}" ${dieOffMm > 0 ? 'R' : 'L'} of punch`);
     if (b.split) flags.push(`Split (${b.toolBlocks.length} blocks)`);
     if (st.gauge) flags.push('Retract gauge');
+    if (fOff) flags.push(`Finger slide ${(fOff > 0 ? '+' : '') + (fOff / IN).toFixed(2)}"`);
     if (b.curvedContact) flags.push('Curved/corner gauge');
     if (b.angledContact) flags.push('Sloped gauge');
     if (b.handleDownWarn && !S.cfg.machine.handlesDown) flags.push('Clamp handles UP');
@@ -1581,7 +1821,7 @@ function printSetupSheet() {
       <td>B${st.gid + 1} · ${mang(st.angle).toFixed(0)}°</td>
       <td>${ev.length ? esc(inch(ev.length, 2)) : '—'}</td>
       <td>${ed ? esc(inch(ed, 3)) : '—'}</td>
-      <td>X ${esc(inch(gaugeRead(b) + off))}<br>R ${esc(inch(gaugeHeight(b)))} (${b.fingerPos === 'toe' ? 'Bottom' : 'Top'})</td>
+      <td>X ${esc(inch(gaugeRead(b) + rOff))}<br>R ${esc(inch(gaugeHeight(b)))} (${b.fingerPos === 'toe' ? 'Bottom' : 'Top'})</td>
       <td>${esc(b.punch ? b.punch.name : '—')}<br>${esc(stackText0(ev.stack))}</td>
       <td>${esc(ev.die ? ev.die.name : '—')}<br>${esc(stackText0(ev.dieStack || ev.stack))}${ev.dieStack ? '' : ' (same)'}</td>
       <td>${esc(flags.join(' · ') || 'Clears tools')}</td>
@@ -1591,6 +1831,7 @@ function printSetupSheet() {
     <h1>${esc(S.name || 'Part')} — Press Brake Setup Sheet</h1>
     <div class="ps-meta">
       <span><b>Thickness:</b> ${esc(inch(m.t, 4))} (${esc(mat ? mat.name : '—')})</span>
+      <span><b>Springback:</b> ${mat && mat.springback ? esc(mat.springback + '°') : '0°'}</span>
       <span><b>Bends:</b> ${S.steps.length}</span>
       <span><b>Peak force:</b> ${peakT.toFixed(2)} T</span>
       <span><b>Tool pieces:</b> ${toolPieces()}</span>
@@ -1647,15 +1888,17 @@ function renderSteps() {
     const gid = +btn.dataset.gid, fl = btn.dataset.flip;
     writeStepOverride(gid, { flip: fl === 'auto' ? null : Number(fl) }); toolsKey = ''; await recompute(false);
   }));
-  el.querySelectorAll('.ov-pos').forEach(btn => btn.addEventListener('click', async () => {
+  el.querySelectorAll('.ov-pos').forEach(btn => btn.addEventListener('click', () => {
     const gid = +btn.dataset.gid, pos = btn.dataset.pos;
-    writeStepOverride(gid, { fingerPos: pos === 'auto' ? null : pos }); toolsKey = ''; await recompute(false);
+    writeStepOverride(gid, { fingerPos: pos === 'auto' ? null : pos }); toolsKey = '';
+    if (!recomputeGaugeOnly(gid)) recompute(false);
   }));
-  el.querySelectorAll('.ov-slide').forEach(btn => btn.addEventListener('click', async () => {
+  el.querySelectorAll('.ov-slide').forEach(btn => btn.addEventListener('click', () => {
     const gid = +btn.dataset.gid, d = +btn.dataset.d;
     const cur = +(readPartOverrides()[gid] && readPartOverrides()[gid].fingerOffset || 0);
     const nxt = d === 0 ? 0 : Math.round((cur + d) * 100) / 100;
-    writeStepOverride(gid, { fingerOffset: nxt || null }); toolsKey = ''; await recompute(false);
+    writeStepOverride(gid, { fingerOffset: nxt || null }); toolsKey = '';
+    if (!recomputeGaugeOnly(gid)) recompute(false);
   }));
   if ($('ovrReset')) $('ovrReset').onclick = () => { clearPartOverrides(); toolsKey = ''; recompute(false); };
   const moveStep = async (i, d) => { const j = i + d; if (j < 0 || j >= S.steps.length) return; const ord = S.plan.order.slice(); [ord[i], ord[j]] = [ord[j], ord[i]];
@@ -1754,6 +1997,14 @@ function renderSetup() {
   renderInventory($('invBox'), { S, SM, $, parseStep, punchSVG, dieSVG, download: downloadText,
     changed: full => { saveCfg(); toolsKey = ''; markOtherBatchStale(); if (S.model) recompute(false); S.dirty = true; if (full) renderSetup(); } });
   const g = id => parseFloat($(id).value);
+  c.materials.forEach((m, i) => {
+    const sbEl = $('ms' + i);
+    if (sbEl) sbEl.addEventListener('change', () => {
+      m.springback = Math.max(0, parseFloat(sbEl.value) || 0);
+      saveCfg();
+      if (S.model) { renderSteps(); if (bendcutTab) bendcutTab.invalidate(); }
+    });
+  });
   $('apply').onclick = () => {
     c.materials.forEach((m, i) => { m.radius = g('mr' + i) * IN; m.k = g('mk' + i); m.die = $('md' + i).value; m.springback = g('ms' + i) || 0; });
     c.uts = g('uts'); c.machine.tonLimit = g('tl'); c.machine.rMax = g('rmax') * IN; c.machine.rOffset = (g('roff') || 0) * IN; c.machine.fingerWidth = g('fwid') * IN; c.machine.fingerDieGap = Math.max(0, g('fdg') || 0) * IN; c.machine.handlesDown = $('hdl').value === 'down'; c.machine.gaugeMargin = Math.max(0, g('gmar')) * IN; c.machine.tableHalf = Math.max(0.2, g('thalf')) * IN;
@@ -1914,7 +2165,25 @@ if ($('speedSel')) $('speedSel').addEventListener('change', e => { S.speed = par
     });
   }
 }
-addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return; if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); } if (e.key === 'ArrowRight') stepBy(1); if (e.key === 'ArrowLeft') stepBy(-1); });
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === ' ') { e.preventDefault(); $('bPlay').click(); }
+  else if (e.key === 'ArrowRight') stepBy(1);
+  else if (e.key === 'ArrowLeft') stepBy(-1);
+  else if (e.key >= '1' && e.key <= '9') {
+    const idx = Number(e.key) - 1;
+    if (S.model && S.steps && idx < S.steps.length) selectStep(idx);
+  } else if (e.key === 'r' || e.key === 'R') {
+    if (!S.model) return;
+    if (S.view === 'brake' && S.steps && S.steps.length) fitBrake(S.cam);
+    else if (S.size) fitPart();
+    S.dirty = true;
+  } else if (e.key === 'v' || e.key === 'V') {
+    if (!S.model) return;
+    setView(S.view === 'brake' ? 'part' : 'brake');
+  }
+});
 
 /* file input, samples, drag and drop */
 const SAMPLES = [

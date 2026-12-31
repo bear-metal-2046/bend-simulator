@@ -2,7 +2,7 @@
 /* global importScripts, occtimportjs, SM */
 'use strict';
 
-importScripts('./occt-import-js.js', './engine.js?v=19');
+importScripts('./occt-import-js.js', './engine.js?v=20');
 
 let occtPromise = null;
 let cachedModel = null;
@@ -106,6 +106,41 @@ self.onmessage = async (ev) => {
       return;
     }
 
+    if (msg.type === 'parseOnly') {
+      self.postMessage({ type: 'progress', id, pct: 10, text: 'Parsing STEP geometry…' });
+      const occt = await ensureOcct();
+      const mesh = parseStepMesh(occt, new Uint8Array(msg.buffer));
+      self.postMessage({ type: 'progress', id, pct: 30, text: 'Detecting bends and flanges…' });
+      const cfg = msg.cfg;
+      if (cfg && cfg.punches) cfg.punches.forEach((p) => { p.reliefBack = cfg.gooseRelief === 'back'; });
+      const model = SM.analyze(mesh, cfg);
+      if (!model.ok) {
+        self.postMessage({ type: 'error', id, error: model.error || 'Could not unfold STEP.' });
+        return;
+      }
+      model.fieldPart = /^GE[-_ ]?\d{4,6}/i.test(String(msg.name || '').trim());
+      const mat = SM.matchMaterial(cfg, model.t, model);
+      SM.buildKinematics(model, mat.k);
+      const so = msg.fixedOrder ? { order: msg.fixedOrder, src: msg.orderSrc || null } : resolveSavedOrder(model.groups.length, msg.savedOrderRec);
+      const heavy = (model.groups || []).some((g) => (g.r || 0) >= 2.5) || SM.isFieldRadius(model);
+      const posCopy = mesh.pos.slice();
+      const norCopy = mesh.nor.slice();
+      const idxCopy = mesh.idx.slice();
+      self.postMessage(
+        {
+          type: 'parseOnlyResult',
+          id,
+          mesh: { pos: posCopy, nor: norCopy, idx: idxCopy, faces: mesh.faces },
+          nGroups: model.groups.length,
+          heavy,
+          orderSrc: so.src,
+          fixedOrder: so.order,
+        },
+        [posCopy.buffer, norCopy.buffer, idxCopy.buffer]
+      );
+      return;
+    }
+
     if (msg.type === 'openStep') {
       self.postMessage({ type: 'progress', id, pct: 10, text: 'Parsing STEP geometry…' });
       const occt = await ensureOcct();
@@ -132,6 +167,7 @@ self.onmessage = async (ev) => {
       const norCopy = mesh.nor.slice();
       const idxCopy = mesh.idx.slice();
       if (msg.allowParallel && model.groups.length >= 6 && !so.order) {
+        const heavy = (model.groups || []).some((g) => (g.r || 0) >= 2.5) || SM.isFieldRadius(model);
         self.postMessage(
           {
             type: 'needParallelBeam',
@@ -139,6 +175,7 @@ self.onmessage = async (ev) => {
             id,
             mesh: { pos: posCopy, nor: norCopy, idx: idxCopy, faces: mesh.faces },
             nGroups: model.groups.length,
+            heavy,
             orderSrc: so.src,
             fixedOrder: so.order,
           },
